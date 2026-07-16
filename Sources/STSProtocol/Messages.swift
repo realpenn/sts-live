@@ -1,17 +1,63 @@
 import Foundation
 
+private let maximumSafeWireInteger: UInt64 = 9_007_199_254_740_991
+
+private func requireSafeWireInteger(
+    _ value: UInt64,
+    codingPath: [any CodingKey]
+) throws {
+    guard value <= maximumSafeWireInteger else {
+        throw DecodingError.dataCorrupted(.init(
+            codingPath: codingPath,
+            debugDescription: "Integer exceeds the shared JavaScript-safe wire range"
+        ))
+    }
+}
+
+private func requireEncodableSafeWireInteger<T: BinaryInteger>(
+    _ value: T,
+    codingPath: [any CodingKey]
+) throws {
+    guard
+        value >= 0,
+        let unsigned = UInt64(exactly: value),
+        unsigned <= maximumSafeWireInteger
+    else {
+        throw EncodingError.invalidValue(value, .init(
+            codingPath: codingPath,
+            debugDescription: "Integer must be nonnegative and JavaScript-safe"
+        ))
+    }
+}
+
+private func requireSafeWireInteger(
+    _ value: Int,
+    codingPath: [any CodingKey]
+) throws {
+    guard value >= 0, UInt64(value) <= maximumSafeWireInteger else {
+        throw DecodingError.dataCorrupted(.init(
+            codingPath: codingPath,
+            debugDescription: "Integer must be nonnegative and JavaScript-safe"
+        ))
+    }
+}
+
+public enum TargetLanguage: String, Codable, Equatable, Sendable {
+    case simplifiedChinese = "zh-Hans"
+}
+
 public struct SessionOpen: Codable, Equatable, Sendable {
     public let filePath: String
     public let trackID: Int
     public let mediaTime: Double
-    public let targetLanguage: String
+    public let targetLanguage: TargetLanguage
     public let generationID: UInt64
 
     public init(
         filePath: String,
         trackID: Int,
         mediaTime: Double,
-        targetLanguage: String,
+        targetLanguage: TargetLanguage,
         generationID: UInt64
     ) {
         self.filePath = filePath
@@ -115,6 +161,57 @@ public struct SessionReady: Codable, Equatable, Sendable {
     }
 }
 
+public enum SessionPhase: String, Codable, Equatable, Sendable {
+    case off
+    case connecting
+    case prebuffering
+    case synchronized
+    case userPaused = "user_paused"
+    case relocating
+    case protectionPaused = "protection_paused"
+    case originalFallback = "original_fallback"
+}
+
+public struct SessionStateUpdate: Codable, Equatable, Sendable {
+    public let state: SessionPhase
+    public let bufferSeconds: Double
+    public let degradationReason: StableError?
+
+    public init(
+        state: SessionPhase,
+        bufferSeconds: Double,
+        degradationReason: StableError?
+    ) {
+        self.state = state
+        self.bufferSeconds = bufferSeconds
+        self.degradationReason = degradationReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state
+        case bufferSeconds = "buffer_seconds"
+        case degradationReason = "degradation_reason"
+    }
+}
+
+public struct SessionErrorMessage: Codable, Equatable, Sendable {
+    public let code: StableError
+    public let retryable: Bool
+    public let userMessage: String
+
+    public init(code: StableError, retryable: Bool, userMessage: String) {
+        self.code = code
+        self.retryable = retryable
+        self.userMessage = userMessage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case code
+        case retryable
+        case userMessage = "user_message"
+    }
+}
+
 public enum ClientMessage: Codable, Equatable, Sendable {
     case sessionOpen(SessionOpen)
     case transportPause(MediaAnchor)
@@ -130,17 +227,59 @@ public enum ClientMessage: Codable, Equatable, Sendable {
 
         switch type {
         case "session.open":
-            self = .sessionOpen(try SessionOpen(from: decoder))
+            let message = try SessionOpen(from: decoder)
+            try requireSafeWireInteger(
+                message.trackID,
+                codingPath: decoder.codingPath + [CodingKeys.trackID]
+            )
+            try requireSafeWireInteger(
+                message.generationID,
+                codingPath: decoder.codingPath + [CodingKeys.generationID]
+            )
+            self = .sessionOpen(message)
         case "transport.pause":
-            self = .transportPause(try MediaAnchor(from: decoder))
+            let anchor = try MediaAnchor(from: decoder)
+            try requireSafeWireInteger(
+                anchor.generationID,
+                codingPath: decoder.codingPath + [CodingKeys.generationID]
+            )
+            self = .transportPause(anchor)
         case "transport.resume":
-            self = .transportResume(try MediaAnchor(from: decoder))
+            let anchor = try MediaAnchor(from: decoder)
+            try requireSafeWireInteger(
+                anchor.generationID,
+                codingPath: decoder.codingPath + [CodingKeys.generationID]
+            )
+            self = .transportResume(anchor)
         case "transport.seek":
-            self = .transportSeek(try MediaAnchor(from: decoder))
+            let anchor = try MediaAnchor(from: decoder)
+            try requireSafeWireInteger(
+                anchor.generationID,
+                codingPath: decoder.codingPath + [CodingKeys.generationID]
+            )
+            self = .transportSeek(anchor)
         case "player.time":
-            self = .playerTime(try PlayerTime(from: decoder))
+            let message = try PlayerTime(from: decoder)
+            try requireSafeWireInteger(
+                message.eventSequence,
+                codingPath: decoder.codingPath + [CodingKeys.eventSequence]
+            )
+            try requireSafeWireInteger(
+                message.generationID,
+                codingPath: decoder.codingPath + [CodingKeys.generationID]
+            )
+            self = .playerTime(message)
         case "player.heartbeat":
-            self = .playerHeartbeat(try PlayerHeartbeat(from: decoder))
+            let message = try PlayerHeartbeat(from: decoder)
+            try requireSafeWireInteger(
+                message.lastTimeEventSequence,
+                codingPath: decoder.codingPath + [CodingKeys.lastTimeEventSequence]
+            )
+            try requireSafeWireInteger(
+                message.generationID,
+                codingPath: decoder.codingPath + [CodingKeys.generationID]
+            )
+            self = .playerHeartbeat(message)
         case "service.shutdown":
             self = .serviceShutdown
         default:
@@ -157,6 +296,14 @@ public enum ClientMessage: Codable, Equatable, Sendable {
 
         switch self {
         case let .sessionOpen(message):
+            try requireEncodableSafeWireInteger(
+                message.trackID,
+                codingPath: encoder.codingPath + [CodingKeys.trackID]
+            )
+            try requireEncodableSafeWireInteger(
+                message.generationID,
+                codingPath: encoder.codingPath + [CodingKeys.generationID]
+            )
             try container.encode("session.open", forKey: .type)
             try container.encode(message.filePath, forKey: .filePath)
             try container.encode(message.trackID, forKey: .trackID)
@@ -170,11 +317,27 @@ public enum ClientMessage: Codable, Equatable, Sendable {
         case let .transportSeek(anchor):
             try encode(anchor: anchor, type: "transport.seek", into: &container)
         case let .playerTime(message):
+            try requireEncodableSafeWireInteger(
+                message.eventSequence,
+                codingPath: encoder.codingPath + [CodingKeys.eventSequence]
+            )
+            try requireEncodableSafeWireInteger(
+                message.generationID,
+                codingPath: encoder.codingPath + [CodingKeys.generationID]
+            )
             try container.encode("player.time", forKey: .type)
             try container.encode(message.timePosition, forKey: .timePosition)
             try container.encode(message.eventSequence, forKey: .eventSequence)
             try container.encode(message.generationID, forKey: .generationID)
         case let .playerHeartbeat(message):
+            try requireEncodableSafeWireInteger(
+                message.lastTimeEventSequence,
+                codingPath: encoder.codingPath + [CodingKeys.lastTimeEventSequence]
+            )
+            try requireEncodableSafeWireInteger(
+                message.generationID,
+                codingPath: encoder.codingPath + [CodingKeys.generationID]
+            )
             try container.encode("player.heartbeat", forKey: .type)
             try container.encode(message.paused, forKey: .paused)
             try container.encode(message.volume, forKey: .volume)
@@ -192,6 +355,10 @@ public enum ClientMessage: Codable, Equatable, Sendable {
         type: String,
         into container: inout KeyedEncodingContainer<CodingKeys>
     ) throws {
+        try requireEncodableSafeWireInteger(
+            anchor.generationID,
+            codingPath: container.codingPath + [CodingKeys.generationID]
+        )
         try container.encode(type, forKey: .type)
         try container.encode(anchor.mediaTime, forKey: .mediaTime)
         try container.encode(anchor.generationID, forKey: .generationID)
@@ -215,40 +382,75 @@ public enum ClientMessage: Codable, Equatable, Sendable {
 }
 
 public enum ServerMessage: Codable, Equatable, Sendable {
+    case sessionState(SessionStateUpdate)
     case sessionReady(SessionReady)
+    case sessionError(SessionErrorMessage)
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let type = try container.decode(String.self, forKey: .type)
 
-        guard type == "session.ready" else {
+        switch type {
+        case "session.state":
+            self = .sessionState(try SessionStateUpdate(from: decoder))
+        case "session.ready":
+            let message = try SessionReady(from: decoder)
+            try requireSafeWireInteger(
+                message.generationID,
+                codingPath: decoder.codingPath + [CodingKeys.generationID]
+            )
+            self = .sessionReady(message)
+        case "session.error":
+            self = .sessionError(try SessionErrorMessage(from: decoder))
+        default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
                 in: container,
                 debugDescription: "Unsupported server message type: \(type)"
             )
         }
-
-        self = .sessionReady(try SessionReady(from: decoder))
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
 
         switch self {
+        case let .sessionState(message):
+            try container.encode("session.state", forKey: .type)
+            try container.encode(message.state, forKey: .state)
+            try container.encode(message.bufferSeconds, forKey: .bufferSeconds)
+            try container.encode(
+                message.degradationReason,
+                forKey: .degradationReason
+            )
         case let .sessionReady(message):
+            try requireEncodableSafeWireInteger(
+                message.generationID,
+                codingPath: encoder.codingPath + [CodingKeys.generationID]
+            )
             try container.encode("session.ready", forKey: .type)
             try container.encode(message.playableStart, forKey: .playableStart)
             try container.encode(message.coverageEnd, forKey: .coverageEnd)
             try container.encode(message.generationID, forKey: .generationID)
+        case let .sessionError(message):
+            try container.encode("session.error", forKey: .type)
+            try container.encode(message.code, forKey: .code)
+            try container.encode(message.retryable, forKey: .retryable)
+            try container.encode(message.userMessage, forKey: .userMessage)
         }
     }
 
     private enum CodingKeys: String, CodingKey {
         case type
+        case state
+        case bufferSeconds = "buffer_seconds"
+        case degradationReason = "degradation_reason"
         case playableStart = "playable_start"
         case coverageEnd = "coverage_end"
         case generationID = "generation_id"
+        case code
+        case retryable
+        case userMessage = "user_message"
     }
 }
 

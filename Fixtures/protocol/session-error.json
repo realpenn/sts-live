@@ -1,0 +1,6 @@
+{
+  "type": "session.error",
+  "code": "session_in_use",
+  "retryable": false,
+  "user_message": "Another IINA session is active."
+}

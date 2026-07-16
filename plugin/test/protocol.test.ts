@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import playerHeartbeat from "../../Fixtures/protocol/player-heartbeat.json";
+import sessionError from "../../Fixtures/protocol/session-error.json";
 import sessionOpen from "../../Fixtures/protocol/session-open.json";
 import sessionReady from "../../Fixtures/protocol/session-ready.json";
+import sessionState from "../../Fixtures/protocol/session-state.json";
 import {
   decodeClientMessage,
   decodeServerMessage,
@@ -21,9 +23,39 @@ describe("protocol fixtures", () => {
     expect(decodeServerMessage(sessionReady)).toEqual(sessionReady);
   });
 
+  it("decodes session.state", () => {
+    expect(decodeServerMessage(sessionState)).toEqual(sessionState);
+  });
+
+  it("decodes session.error", () => {
+    expect(decodeServerMessage(sessionError)).toEqual(sessionError);
+  });
+
   it("rejects unknown message types", () => {
     expect(() => decodeClientMessage({ type: "transport.warp" })).toThrow(
       "Unsupported client message type",
     );
+  });
+
+  it("rejects unsupported target languages", () => {
+    expect(() => decodeClientMessage({
+      ...sessionOpen,
+      target_language: "en-US",
+    })).toThrow("target_language must be zh-Hans");
+  });
+
+  it("rejects generation IDs outside the shared UInt64-safe subset", () => {
+    expect(() => decodeClientMessage({
+      ...sessionOpen,
+      generation_id: -1,
+    })).toThrow("generation_id must be a nonnegative safe integer");
+    expect(() => decodeClientMessage({
+      ...sessionOpen,
+      generation_id: 1.5,
+    })).toThrow("generation_id must be a nonnegative safe integer");
+    expect(() => decodeClientMessage({
+      ...sessionOpen,
+      generation_id: Number.MAX_SAFE_INTEGER + 1,
+    })).toThrow("generation_id must be a nonnegative safe integer");
   });
 });
