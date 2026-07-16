@@ -16,7 +16,7 @@ public struct FFmpegDecoder: Sendable {
         file: URL,
         trackID: Int,
         start: Double,
-        generationID: Int
+        generationID: UInt64
     ) -> AsyncThrowingStream<PCMBlock, Error> {
         let lifetime = ProcessLifetime()
         return AsyncThrowingStream { continuation in
@@ -129,7 +129,7 @@ public struct FFmpegDecoder: Sendable {
 private func yield(
     _ data: Data,
     mediaCursor: inout Double,
-    generationID: Int,
+    generationID: UInt64,
     continuation: AsyncThrowingStream<PCMBlock, Error>.Continuation
 ) -> Bool {
     let samples = data.withUnsafeBytes { rawBuffer in

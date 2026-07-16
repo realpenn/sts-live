@@ -2,6 +2,19 @@ import STSModels
 import Testing
 
 @Suite struct VADPostProcessorTests {
+    @Test func generationIdentifierUsesFullWireRange() {
+        var processor = VADPostProcessor(frameSeconds: 0.032)
+        for index in 0..<3 {
+            _ = processor.consume(
+                probability: 0.8,
+                frameIndex: index,
+                generationID: UInt64.max
+            )
+        }
+
+        #expect(processor.flush(generationID: UInt64.max).first?.generationID == UInt64.max)
+    }
+
     @Test func activatesAfterThreeFramesAndEndsAfterEight() {
         var processor = VADPostProcessor(frameSeconds: 0.032)
         let probabilities = [0.61, 0.62, 0.63] + Array(repeating: 0.34, count: 8)

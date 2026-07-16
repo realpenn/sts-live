@@ -51,7 +51,7 @@ public actor SileroVAD {
         repeating: Float.zero,
         count: SileroVAD.contextSampleCount
     )
-    private var currentGenerationID: Int?
+    private var currentGenerationID: UInt64?
     private var lastFrameIndex: Int?
     private var postProcessor: VADPostProcessor
 
@@ -76,7 +76,7 @@ public actor SileroVAD {
     public func consume(
         samples: [Float],
         frameIndex: Int,
-        generationID: Int,
+        generationID: UInt64,
         sampleRate: Int = SileroVAD.sampleRate
     ) throws -> [SpeechSegment] {
         let probability = try speechProbability(
@@ -95,7 +95,7 @@ public actor SileroVAD {
     public func speechProbability(
         samples: [Float],
         frameIndex: Int,
-        generationID: Int,
+        generationID: UInt64,
         sampleRate: Int = SileroVAD.sampleRate
     ) throws -> Float {
         guard samples.count == Self.frameSampleCount else {
@@ -152,15 +152,15 @@ public actor SileroVAD {
         return probability
     }
 
-    public func flush(generationID: Int) -> [SpeechSegment] {
+    public func flush(generationID: UInt64) -> [SpeechSegment] {
         postProcessor.flush(generationID: generationID)
     }
 
-    public func reset(generationID: Int? = nil) {
+    public func reset(generationID: UInt64? = nil) {
         resetInferenceState(generationID: generationID)
     }
 
-    private func resetInferenceState(generationID: Int?) {
+    private func resetInferenceState(generationID: UInt64?) {
         recurrentState = Array(repeating: 0, count: Self.recurrentStateCount)
         context = Array(repeating: 0, count: Self.contextSampleCount)
         currentGenerationID = generationID

@@ -23,6 +23,7 @@ import Testing
         var maximumFrameError = 0
 
         for (caseIndex, fixture) in reference.cases.enumerated() {
+            let generationID = UInt64(caseIndex)
             let samples = try decodeMono16k(repository.appending(path: fixture.source))
             #expect(samples.count == fixture.sampleCount)
             #expect(samples.count / 512 == fixture.frameCount)
@@ -37,7 +38,7 @@ import Testing
                 let probability = try await vad.speechProbability(
                     samples: frame,
                     frameIndex: frameIndex,
-                    generationID: caseIndex
+                    generationID: generationID
                 )
                 totalInferenceSeconds += started.duration(to: .now).seconds
                 maximumProbabilityError = max(
@@ -47,15 +48,15 @@ import Testing
                 segments += processor.consume(
                     probability: Double(probability),
                     frameIndex: frameIndex,
-                    generationID: caseIndex
+                    generationID: generationID
                 )
             }
-            segments += processor.flush(generationID: caseIndex)
+            segments += processor.flush(generationID: generationID)
             segments = VADPostProcessor.merge(segments)
             #expect(maximumProbabilityError <= 0.000_1)
 
             let expected = fixture.segments.map {
-                SpeechSegment(start: $0.start, end: $0.end, generationID: caseIndex)
+                SpeechSegment(start: $0.start, end: $0.end, generationID: generationID)
             }
             if segments.count != expected.count {
                 maximumFrameError = .max

@@ -12,13 +12,13 @@ public struct PCMBlock: Equatable, Sendable {
     public let samples: [Float]
     public let format: PCMFormat
     public let range: Range<Double>
-    public let generationID: Int
+    public let generationID: UInt64
 
     public init(
         samples: [Float],
         format: PCMFormat = .float32Stereo48k,
         range: Range<Double>,
-        generationID: Int
+        generationID: UInt64
     ) {
         self.samples = samples
         self.format = format

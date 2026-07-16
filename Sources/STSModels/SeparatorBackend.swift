@@ -10,7 +10,7 @@ public struct SeparatedBlock: Equatable, Sendable {
     public let vocalCandidate: PCMBlock
     public let accompaniment: PCMBlock
     public let range: Range<Double>
-    public let generationID: Int
+    public let generationID: UInt64
 
     public init(vocalCandidate: PCMBlock, accompaniment: PCMBlock) throws {
         guard vocalCandidate.format == accompaniment.format,
