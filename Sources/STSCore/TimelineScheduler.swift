@@ -38,7 +38,10 @@ public struct ScheduledAudio: Equatable, Sendable {
 
 public struct TimelineScheduler: Sendable {
     public private(set) var currentGenerationID: UInt64
+    public private(set) var carriedDelaySeconds: Double = 0
     private var pendingSegments: [SpeechSegment] = []
+    private var lastEnqueuedEnd: Double?
+    private var lastScheduledEnd: Double?
 
     public var pendingSegmentCount: Int { pendingSegments.count }
 
@@ -52,12 +55,15 @@ public struct TimelineScheduler: Sendable {
             segment.generationID == currentGenerationID,
             segment.start.isFinite,
             segment.end.isFinite,
-            segment.duration > 0
+            segment.start >= 0,
+            segment.duration > 0,
+            lastEnqueuedEnd.map({ segment.start >= $0 }) ?? true
         else {
             return false
         }
 
         pendingSegments.append(segment)
+        lastEnqueuedEnd = segment.end
         return true
     }
 
@@ -75,10 +81,14 @@ public struct TimelineScheduler: Sendable {
         let unclampedRate = translated.duration / segment.duration
         let rate = min(1.15, max(0.85, unclampedRate))
         let renderedDuration = translated.duration / rate
+        let start = max(segment.start, lastScheduledEnd ?? segment.start)
+        let end = start + renderedDuration
+        lastScheduledEnd = end
+        carriedDelaySeconds = max(0, end - segment.end)
 
         return ScheduledAudio(
-            start: segment.start,
-            end: segment.start + renderedDuration,
+            start: start,
+            end: end,
             rate: rate,
             generationID: currentGenerationID
         )
@@ -88,5 +98,8 @@ public struct TimelineScheduler: Sendable {
         guard generationID > currentGenerationID else { return }
         currentGenerationID = generationID
         pendingSegments.removeAll(keepingCapacity: true)
+        lastEnqueuedEnd = nil
+        lastScheduledEnd = nil
+        carriedDelaySeconds = 0
     }
 }

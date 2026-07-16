@@ -59,4 +59,39 @@ struct TimelineSchedulerTests {
         #expect(!acceptedOldSegment)
         #expect(acceptedOldAudio == nil)
     }
+
+    @Test func overlongAudioNeverOverlapsAndRealignsAtTheNextSafeGap() throws {
+        var scheduler = TimelineScheduler(initialGenerationID: 7)
+        let firstAccepted = scheduler.enqueue(.init(start: 10, end: 12, generationID: 7))
+        let secondAccepted = scheduler.enqueue(.init(start: 12.3, end: 14.3, generationID: 7))
+        let thirdAccepted = scheduler.enqueue(.init(start: 20, end: 22, generationID: 7))
+        #expect(firstAccepted)
+        #expect(secondAccepted)
+        #expect(thirdAccepted)
+
+        let overlongResult = scheduler.schedule(.init(duration: 3, generationID: 7))
+        let carriedResult = scheduler.schedule(.init(duration: 2, generationID: 7))
+        let overlong = try #require(overlongResult)
+        let carried = try #require(carriedResult)
+        #expect(carried.start == overlong.end)
+        #expect(carried.start >= overlong.end)
+        #expect(scheduler.carriedDelaySeconds > 0)
+
+        let realignedResult = scheduler.schedule(.init(duration: 2, generationID: 7))
+        let realigned = try #require(realignedResult)
+        #expect(realigned.start == 20)
+        #expect(realigned.end == 22)
+        #expect(scheduler.carriedDelaySeconds == 0)
+    }
+
+    @Test func rejectsOverlappingOrOutOfOrderSourceSegments() {
+        var scheduler = TimelineScheduler(initialGenerationID: 7)
+        let accepted = scheduler.enqueue(.init(start: 10, end: 12, generationID: 7))
+        let overlapping = scheduler.enqueue(.init(start: 11.9, end: 13, generationID: 7))
+        let outOfOrder = scheduler.enqueue(.init(start: 9, end: 10, generationID: 7))
+        #expect(accepted)
+        #expect(!overlapping)
+        #expect(!outOfOrder)
+        #expect(scheduler.pendingSegmentCount == 1)
+    }
 }

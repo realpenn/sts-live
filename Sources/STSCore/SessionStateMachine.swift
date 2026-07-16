@@ -23,9 +23,15 @@ public enum SessionState: Equatable, Sendable {
 
 public enum SessionEvent: Equatable, Sendable {
     case enable
+    case disable
     case connected
     case coverage(BufferCoverage)
+    case userPause
+    case userResume
+    case seek
+    case relocationPrepared
     case protectionElapsed(seconds: Double)
+    case fallbackRecovery(coverage: BufferCoverage, isSafeGap: Bool)
 }
 
 public enum SessionTransition: Equatable, Sendable {
@@ -33,7 +39,11 @@ public enum SessionTransition: Equatable, Sendable {
     case enter(SessionState)
     case ready
     case requestPause
+    case requestResume
+    case relocate
     case degradeToOriginal
+    case restoreDubbing
+    case disableDubbing
 }
 
 public enum SessionStateMachineError: Error, Equatable, Sendable {
@@ -57,6 +67,13 @@ public struct SessionStateMachine: Sendable {
 
     public mutating func handle(_ event: SessionEvent) throws -> SessionTransition {
         switch (state, event) {
+        case (.off, .disable):
+            return .none
+
+        case (_, .disable):
+            state = .off
+            return .disableDubbing
+
         case (.off, .enable):
             return enter(.connecting)
 
@@ -82,6 +99,28 @@ public struct SessionStateMachine: Sendable {
             guard seconds >= 15 else { return .none }
             state = .originalFallback
             return .degradeToOriginal
+
+        case (.synchronized, .userPause):
+            return enter(.userPaused)
+
+        case (.userPaused, .userResume):
+            state = .synchronized
+            return .requestResume
+
+        case (.off, .seek):
+            throw SessionStateMachineError.invalidTransition(from: state, event: event)
+
+        case (_, .seek):
+            state = .relocating
+            return .relocate
+
+        case (.relocating, .relocationPrepared):
+            return enter(.prebuffering)
+
+        case let (.originalFallback, .fallbackRecovery(coverage, isSafeGap)):
+            guard isSafeGap, coverage.common >= targetSeconds else { return .none }
+            state = .synchronized
+            return .restoreDubbing
 
         default:
             throw SessionStateMachineError.invalidTransition(from: state, event: event)

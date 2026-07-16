@@ -39,7 +39,16 @@ struct MediaClockTests {
             sampleCursor: 48_000
         )
 
-        let mediaTime = try #require(clock.mediaTime(at: 96_000, sampleRate: 48_000))
+        let mediaTime = try #require(clock.mediaTime(
+            at: 96_000,
+            sampleRate: 48_000,
+            generationID: 7
+        ))
         #expect(mediaTime == 13.5)
+        #expect(clock.mediaTime(
+            at: 96_000,
+            sampleRate: 48_000,
+            generationID: 6
+        ) == nil)
     }
 }
