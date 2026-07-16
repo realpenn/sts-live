@@ -61,6 +61,20 @@ struct ProtocolFixtureTests {
         #expect(object["degradation_reason"] is NSNull)
     }
 
+    @Test func sessionStateRequiresExplicitDegradationField() {
+        let data = Data("""
+            {
+              "type": "session.state",
+              "state": "prebuffering",
+              "buffer_seconds": 6.5
+            }
+            """.utf8)
+
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder.sts.decode(ServerMessage.self, from: data)
+        }
+    }
+
     @Test func decodesSessionErrorFixture() throws {
         let message = try decodeFixture("session-error.json", as: ServerMessage.self)
 

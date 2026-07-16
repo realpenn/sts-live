@@ -198,14 +198,38 @@ struct LoopbackServerTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let rendezvousURL = directory.appending(path: "run/sidecar.json")
         let executableURL = try sidecarExecutableURL()
+        let preSessionProcess = sidecarProcess(
+            executableURL: executableURL,
+            rendezvousURL: rendezvousURL
+        )
+        defer {
+            if preSessionProcess.isRunning { preSessionProcess.terminate() }
+        }
+
+        try preSessionProcess.run()
+        let rendezvous = try await waitForRendezvous(at: rendezvousURL)
+        let endpoint = LoopbackEndpoint(host: "127.0.0.1", port: Int(rendezvous.port))
+
+        let preSessionClient = try await openAuthorizedConnection(
+            endpoint: endpoint,
+            sessionToken: rendezvous.sessionToken
+        )
+        try await preSessionClient.send(.serviceShutdown)
+        #expect(await waitForExit(preSessionProcess))
+        #expect(preSessionProcess.terminationStatus == EXIT_SUCCESS)
+        try await preSessionClient.close()
+
         let primary = sidecarProcess(executableURL: executableURL, rendezvousURL: rendezvousURL)
         defer {
             if primary.isRunning { primary.terminate() }
         }
-
         try primary.run()
-        let rendezvous = try await waitForRendezvous(at: rendezvousURL)
-        let endpoint = LoopbackEndpoint(host: "127.0.0.1", port: Int(rendezvous.port))
+        let restartedRendezvous = try await waitForRendezvous(at: rendezvousURL)
+        #expect(restartedRendezvous != rendezvous)
+        let restartedEndpoint = LoopbackEndpoint(
+            host: "127.0.0.1",
+            port: Int(restartedRendezvous.port)
+        )
 
         let duplicate = sidecarProcess(
             executableURL: executableURL,
@@ -215,15 +239,15 @@ struct LoopbackServerTests {
         #expect(await waitForExit(duplicate))
         #expect(duplicate.terminationStatus != EXIT_SUCCESS)
         #expect(primary.isRunning)
-        #expect(try await RendezvousStore().read(from: rendezvousURL) == rendezvous)
+        #expect(try await RendezvousStore().read(from: rendezvousURL) == restartedRendezvous)
 
         let owner = try await openAuthorizedConnection(
-            endpoint: endpoint,
-            sessionToken: rendezvous.sessionToken
+            endpoint: restartedEndpoint,
+            sessionToken: restartedRendezvous.sessionToken
         )
         let contender = try await openAuthorizedConnection(
-            endpoint: endpoint,
-            sessionToken: rendezvous.sessionToken
+            endpoint: restartedEndpoint,
+            sessionToken: restartedRendezvous.sessionToken
         )
 
         try await owner.send(.sessionOpen(.init(
@@ -253,13 +277,34 @@ struct LoopbackServerTests {
         #expect(error.code == .sessionInUse)
         #expect(!error.retryable)
 
+        try await contender.send(.serviceShutdown)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(primary.isRunning)
+
+        try await contender.close()
+        for index in 0..<10 {
+            let transient = try await openAuthorizedConnection(
+                endpoint: restartedEndpoint,
+                sessionToken: restartedRendezvous.sessionToken
+            )
+            try await transient.send(.sessionOpen(.init(
+                filePath: "/tmp/transient-\(index).mkv",
+                trackID: index,
+                mediaTime: 0,
+                targetLanguage: .simplifiedChinese,
+                generationID: UInt64(index + 2)
+            )))
+            try await transient.close()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(primary.isRunning)
+
         try await owner.send(.serviceShutdown)
         #expect(await waitForExit(primary))
         #expect(primary.terminationStatus == EXIT_SUCCESS)
         #expect(!FileManager.default.fileExists(atPath: rendezvousURL.path))
 
         try await owner.close()
-        try await contender.close()
     }
 
     @Test func idleLeaseSignalsAfterSixtySecondsWithoutClients() {

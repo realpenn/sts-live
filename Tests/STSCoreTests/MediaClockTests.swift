@@ -51,4 +51,25 @@ struct MediaClockTests {
             generationID: 6
         ) == nil)
     }
+
+    @Test func lateGenerationCannotReplaceCurrentAnchor() throws {
+        var clock = MediaClock()
+        let acceptedCurrent = clock.anchor(
+            MediaAnchor(mediaTime: 20, generationID: 8),
+            sampleCursor: 48_000
+        )
+        let acceptedLate = clock.anchor(
+            MediaAnchor(mediaTime: 5, generationID: 7),
+            sampleCursor: 48_000
+        )
+        #expect(acceptedCurrent)
+        #expect(!acceptedLate)
+
+        let mediaTime = try #require(clock.mediaTime(
+            at: 96_000,
+            sampleRate: 48_000,
+            generationID: 8
+        ))
+        #expect(mediaTime == 21)
+    }
 }
