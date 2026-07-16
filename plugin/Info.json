@@ -1,0 +1,15 @@
+{
+  "name": "STS Live",
+  "identifier": "com.realpenn.sts-live",
+  "version": "0.1.0",
+  "author": {
+    "name": "Penn Liu"
+  },
+  "description": "IINA 日文动画实时中文配音",
+  "entry": "dist/main.js",
+  "permissions": [
+    "file-system",
+    "show-osd",
+    "show-alert"
+  ]
+}
