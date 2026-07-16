@@ -601,6 +601,7 @@ git commit -m "feat: add IINA player bridge and settings"
 - Modify: `plugin/test/session-controller.test.ts`
 - Create: `plugin/test/main.test.ts`
 - Create: `Fixtures/protocol/plugin-contract.json`
+- Create: `scripts/plugin-contract-client.ts`
 - Create: `scripts/test-plugin-contract.sh`
 
 **Interfaces:**
@@ -704,7 +705,7 @@ Expected: PASS；生产 `main.ts` 不再使用空客户端或测试桩。
 
 - [ ] **Step 7: 实现 Swift 假 sidecar 和跨语言契约夹具**
 
-`sts-fake-sidecar --scenario Fixtures/protocol/plugin-contract.json` 使用与生产相同的 HTTP 服务：收到 `session.open` 后依次发送 `prebuffering` 和覆盖 `media_time + 8` 的 `ready`；收到 seek 后以新 generation 发送 `relocating` 和 `ready`；收到 `service.shutdown` 后关闭租约并退出。`scripts/test-plugin-contract.sh` 构建假服务后运行 Swift 契约测试和插件契约测试，不后台遗留进程。
+`sts-fake-sidecar --scenario Fixtures/protocol/plugin-contract.json` 使用与生产相同的 HTTP 服务：收到 `session.open` 后依次发送 `prebuffering` 和覆盖 `media_time + 8` 的 `ready`；收到 seek 后以新 generation 发送 `relocating` 和 `ready`；收到 `service.shutdown` 后关闭租约并退出。`scripts/plugin-contract-client.ts` 通过 Node 22 `fetch` 适配器复用生产 `IINAHTTPSidecarClientFactory`，验证共享场景中的 ready、seek 换代和 shutdown；`scripts/test-plugin-contract.sh` 构建假服务及该驱动器后运行 Swift 与 TypeScript 契约测试，不后台遗留进程。
 
 Run: `scripts/test-plugin-contract.sh`
 
