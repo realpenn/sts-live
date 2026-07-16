@@ -19,10 +19,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      - name: Install FFmpeg media tools
+      - name: Install media and model runtimes
         run: |
           if [[ ! -x /opt/homebrew/bin/ffmpeg || ! -x /opt/homebrew/bin/ffprobe ]]; then
             brew install ffmpeg
+          fi
+          if ! brew list --versions onnxruntime >/dev/null; then
+            brew install onnxruntime
           fi
       - name: Resolve dependencies
         run: swift package resolve

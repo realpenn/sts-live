@@ -3,7 +3,10 @@ name = "sts-model-lab"
 version = "0.1.0"
 description = "Reproducible reference tooling for STS Live model qualification"
 requires-python = ">=3.12,<3.13"
-dependencies = []
+dependencies = [
+    "numpy==2.4.2",
+    "onnxruntime==1.27.0",
+]
 
 [project.scripts]
 model-lab = "model_lab.reference:main"
