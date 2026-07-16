@@ -36,6 +36,14 @@ let package = Package(
             dependencies: ["STSCore", "STSProtocol"]
         ),
         .testTarget(
+            name: "STSProtocolTests",
+            dependencies: [
+                "STSProtocol",
+                .product(name: "Testing", package: "swift-testing"),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
             name: "STSServiceTests",
             dependencies: [
                 "STSCore",

@@ -1,0 +1,9 @@
+{
+  "type": "player.heartbeat",
+  "paused": false,
+  "volume": 72,
+  "muted": false,
+  "speed": 1,
+  "last_time_event_sequence": 41,
+  "generation_id": 7
+}
