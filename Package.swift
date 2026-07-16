@@ -20,6 +20,7 @@ let package = Package(
     products: [
         .library(name: "STSProtocol", targets: ["STSProtocol"]),
         .library(name: "STSCore", targets: ["STSCore"]),
+        .library(name: "STSMedia", targets: ["STSMedia"]),
         .library(name: "STSSecurity", targets: ["STSSecurity"]),
         .library(name: "STSService", targets: ["STSService"]),
         .executable(name: "sts-live-sidecar", targets: ["STSLiveSidecar"]),
@@ -38,6 +39,7 @@ let package = Package(
     targets: [
         .target(name: "STSProtocol"),
         .target(name: "STSCore", dependencies: ["STSProtocol"]),
+        .target(name: "STSMedia"),
         .target(name: "STSSecurity"),
         .target(
             name: "STSService",
@@ -70,6 +72,14 @@ let package = Package(
             name: "STSProtocolTests",
             dependencies: [
                 "STSProtocol",
+                .product(name: "Testing", package: "swift-testing"),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "STSMediaTests",
+            dependencies: [
+                "STSMedia",
                 .product(name: "Testing", package: "swift-testing"),
             ],
             linkerSettings: testLinkerSettings

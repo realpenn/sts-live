@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "generator": "scripts/generate-fixtures.sh",
+  "fixtures": [
+    {
+      "file": "two-track.mkv",
+      "duration_seconds": 15,
+      "audio_tracks": [
+        { "index": 0, "language": "jpn", "frequency_hz": 440 },
+        { "index": 1, "language": "eng", "frequency_hz": 880 }
+      ]
+    }
+  ]
+}
