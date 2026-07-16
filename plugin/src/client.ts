@@ -99,6 +99,7 @@ class IINAHTTPSidecarClient implements SidecarClient {
   private closed = false;
   private disconnectNotified = false;
   private consecutivePollFailures = 0;
+  private sendTail: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly http: HTTPPort,
@@ -115,17 +116,22 @@ class IINAHTTPSidecarClient implements SidecarClient {
     void this.pollLoop();
   }
 
-  async send(message: ClientMessage): Promise<void> {
+  send(message: ClientMessage): Promise<void> {
     if (this.closed) throw new Error("sidecar client is closed");
-    const result = await this.http.post(
-      `${this.root}/v1/message`,
-      requestOptions({
-        ...authorizationHeader(this.rendezvous),
-        "X-STS-Client-ID": this.clientID,
-        "Content-Type": "application/json",
-      }, message),
-    );
-    requireStatus(result, 202, "message rejected");
+    const operation = this.sendTail.then(async () => {
+      if (this.closed) throw new Error("sidecar client is closed");
+      const result = await this.http.post(
+        `${this.root}/v1/message`,
+        requestOptions({
+          ...authorizationHeader(this.rendezvous),
+          "X-STS-Client-ID": this.clientID,
+          "Content-Type": "application/json",
+        }, message),
+      );
+      requireStatus(result, 202, "message rejected");
+    });
+    this.sendTail = operation.catch(() => undefined);
+    return operation;
   }
 
   async health(): Promise<boolean> {

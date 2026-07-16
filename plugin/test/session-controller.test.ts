@@ -94,10 +94,14 @@ class FakeClient implements SidecarClient {
   sent: ClientMessage[] = [];
   healthResults: boolean[] = [true];
   closed = false;
+  sendGate: Deferred<void> | undefined;
   onMessage: (message: ServerMessage) => void = () => undefined;
   onDisconnect: () => void = () => undefined;
 
-  async send(message: ClientMessage) { this.sent.push(message); }
+  async send(message: ClientMessage) {
+    this.sent.push(message);
+    await this.sendGate?.promise;
+  }
   async health() { return this.healthResults.shift() ?? true; }
   async close() { this.closed = true; }
   emit(message: ServerMessage) { this.onMessage(message); }
@@ -147,6 +151,7 @@ function harness() {
   const clients = new FakeClients();
   const states: string[] = [];
   const errors: string[] = [];
+  const generations: number[] = [];
   const controller = new SessionController({
     player,
     scheduler,
@@ -154,8 +159,18 @@ function harness() {
     clients,
     onStateChange: (state) => states.push(state),
     onError: (code) => errors.push(code),
+    onGenerationChange: (generation) => generations.push(generation),
   });
-  return { player, scheduler, sidecars, clients, states, errors, controller };
+  return {
+    player,
+    scheduler,
+    sidecars,
+    clients,
+    states,
+    errors,
+    generations,
+    controller,
+  };
 }
 
 async function settle(): Promise<void> {
@@ -377,6 +392,7 @@ describe("SessionController", () => {
       media_time: 20,
       generation_id: 2,
     });
+    expect(h.generations).toEqual([2]);
     expect(h.player.paused).toBe(true);
     client.emit({
       type: "session.ready",
@@ -392,6 +408,73 @@ describe("SessionController", () => {
       generation_id: 2,
     });
     expect(h.player.paused).toBe(false);
+  });
+
+  it("reopens changed media with a controller-owned generation", async () => {
+    const h = harness();
+    await h.controller.enable(sessionOpen());
+    const changed = {
+      ...sessionOpen(999),
+      file_path: "/tmp/next.mkv",
+      media_time: 0,
+    };
+
+    await h.controller.reopen(changed);
+
+    const sent = h.clients.clients[0].sent;
+    expect(sent[sent.length - 1]).toEqual({
+      ...changed,
+      generation_id: 2,
+    });
+    expect(h.generations).toEqual([2]);
+    expect(h.player.paused).toBe(true);
+    expect(h.controller.state).toBe("relocating");
+  });
+
+  it("restores the new track and volume after reopening while preserving mute intent", async () => {
+    const h = harness();
+    await h.controller.enable(sessionOpen());
+    h.clients.clients[0].emit({
+      type: "session.ready",
+      playable_start: 12.5,
+      coverage_end: 20.5,
+      generation_id: 1,
+    });
+    h.player.trackId = 8;
+    h.player.volume = 33;
+
+    await h.controller.reopen({
+      ...sessionOpen(),
+      file_path: "/tmp/next.mkv",
+      track_id: 8,
+      media_time: 0,
+    });
+    await h.controller.disable();
+
+    expect({
+      trackId: h.player.trackId,
+      volume: h.player.volume,
+      muted: h.player.muted,
+    }).toEqual({ trackId: 8, volume: 33, muted: false });
+  });
+
+  it("forwards player telemetry only while a client is active", async () => {
+    const h = harness();
+    const heartbeat: ClientMessage = {
+      type: "player.heartbeat",
+      paused: false,
+      volume: 72,
+      muted: false,
+      speed: 1,
+      last_time_event_sequence: 1,
+      generation_id: 1,
+    };
+
+    await h.controller.send(heartbeat);
+    await h.controller.enable(sessionOpen());
+    await h.controller.send(heartbeat);
+
+    expect(h.clients.clients[0].sent).toEqual([sessionOpen(), heartbeat]);
   });
 
   it("shutdown cancels recovery and restores the original state", async () => {
@@ -413,6 +496,28 @@ describe("SessionController", () => {
     expect(h.controller.state).toBe("off");
     expect(h.scheduler.intervals.size).toBe(0);
     expect(h.scheduler.timeouts.size).toBe(0);
+  });
+
+  it("restores original audio before a slow shutdown request completes", async () => {
+    const h = harness();
+    await h.controller.enable(sessionOpen());
+    const client = h.clients.clients[0];
+    client.emit({
+      type: "session.ready",
+      playable_start: 12.5,
+      coverage_end: 20.5,
+      generation_id: 1,
+    });
+    client.sendGate = new Deferred<void>();
+
+    const disabling = h.controller.disable();
+    await settle();
+
+    expect(h.player.muted).toBe(false);
+    expect(h.player.paused).toBe(false);
+    expect(h.controller.state).toBe("off");
+    client.sendGate.resolve(undefined);
+    await disabling;
   });
 
   it("stays off when a pending launch fails after the user disables", async () => {

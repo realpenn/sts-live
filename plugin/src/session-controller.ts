@@ -44,6 +44,7 @@ export type SessionControllerOptions = {
   clients: SidecarClientFactory;
   onStateChange?: (state: SessionPhase) => void;
   onError?: (code: StableError, userMessage?: string) => void;
+  onGenerationChange?: (generation: number) => void;
 };
 
 export class SessionController {
@@ -96,6 +97,7 @@ export class SessionController {
       media_time: mediaTime,
       generation_id: generation,
     };
+    this.options.onGenerationChange?.(generation);
     this.beginProtection();
     this.setState("relocating");
     try {
@@ -109,22 +111,54 @@ export class SessionController {
     }
   }
 
+  async reopen(open: SessionOpen): Promise<void> {
+    const client = this.client;
+    const current = this.currentOpen;
+    if (!this.desired || client === undefined || current === undefined) return;
+    const currentAudio = captureOriginalAudio(this.options.player);
+    this.originalAudio = {
+      trackId: currentAudio.trackId,
+      volume: currentAudio.volume,
+      muted: this.originalAudio?.muted ?? currentAudio.muted,
+    };
+    const generation = nextGeneration(current.generation_id);
+    this.currentOpen = { ...open, generation_id: generation };
+    this.options.onGenerationChange?.(generation);
+    this.beginProtection();
+    this.setState("relocating");
+    try {
+      await client.send(this.currentOpen);
+    } catch {
+      await this.handleServiceFailure();
+    }
+  }
+
+  async send(message: ClientMessage): Promise<void> {
+    const client = this.client;
+    if (!this.desired || client === undefined) return;
+    try {
+      await client.send(message);
+    } catch {
+      await this.handleServiceFailure();
+    }
+  }
+
   async disable(): Promise<void> {
     this.desired = false;
     this.attempt += 1;
     this.cancelTimers();
     const client = this.client;
     this.client = undefined;
-    if (client !== undefined) {
-      try { await client.send({ type: "service.shutdown" }); } catch { /* best effort */ }
-      try { await client.close(); } catch { /* best effort */ }
-    }
     this.restoreOriginalAudioAndPlayback();
     this.currentOpen = undefined;
     this.originalAudio = undefined;
     this.sidecar = undefined;
     this.failureInProgress = false;
     this.setState("off");
+    if (client !== undefined) {
+      try { await client.send({ type: "service.shutdown" }); } catch { /* best effort */ }
+      try { await client.close(); } catch { /* best effort */ }
+    }
   }
 
   private async connectAttempt(): Promise<void> {
@@ -172,9 +206,13 @@ export class SessionController {
         break;
 
       case "session.state":
+        if (message.state === "off") {
+          void this.disable();
+          break;
+        }
         if (message.state === "protection_paused") {
           this.beginProtection();
-        } else if (message.state === "original_fallback" || message.state === "off") {
+        } else if (message.state === "original_fallback") {
           this.restoreOriginalAudioAndPlayback();
         }
         this.setState(message.state);
@@ -239,15 +277,15 @@ export class SessionController {
     this.stopHealthChecks();
     const client = this.client;
     this.client = undefined;
-    if (client !== undefined) {
-      try { await client.close(); } catch { /* failure path */ }
-    }
     if (removeRendezvous && failedSidecar !== undefined) {
       this.options.sidecars.removeRendezvousIfMatching(failedSidecar.rendezvous);
     }
     this.sidecar = undefined;
     this.restoreOriginalAudioAndPlayback();
     this.setState("original_fallback");
+    if (client !== undefined) {
+      try { await client.close(); } catch { /* failure path */ }
+    }
 
     if (allowRestart && this.desired && !this.restartUsed) {
       this.restartUsed = true;
@@ -266,6 +304,7 @@ export class SessionController {
       media_time: this.options.player.currentMediaTime(),
       generation_id: nextGeneration(current.generation_id),
     };
+    this.options.onGenerationChange?.(this.currentOpen.generation_id);
     try {
       await this.connectAttempt();
     } catch {

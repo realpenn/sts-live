@@ -165,7 +165,9 @@ struct LoopbackHTTPTests {
 
         do {
             let endpoint = try await server.start()
+            var events = server.events.makeAsyncIterator()
             let client = try await openClient(endpoint, token: "local-secret")
+            #expect(await events.next() == .connected(client.id))
             let first = Task {
                 try await request(
                     endpoint,
@@ -188,7 +190,17 @@ struct LoopbackHTTPTests {
             )
             #expect(duplicate.status == 409)
             #expect(try await first.value.status == 409)
+            #expect(await events.next() == .disconnected(client.id))
+            #expect(try await request(
+                endpoint,
+                method: "GET",
+                path: "/v1/events",
+                token: "local-secret",
+                clientID: client.id,
+                cursor: 0
+            ).status == 409)
             try await server.stop()
+            #expect(await events.next() == nil)
         } catch {
             try? await server.stop()
             throw error
@@ -204,7 +216,9 @@ struct LoopbackHTTPTests {
 
         do {
             let endpoint = try await server.start()
+            var events = server.events.makeAsyncIterator()
             let client = try await openClient(endpoint, token: "local-secret")
+            #expect(await events.next() == .connected(client.id))
             let oversized = try await request(
                 endpoint,
                 method: "POST",
@@ -224,6 +238,7 @@ struct LoopbackHTTPTests {
             await #expect(throws: HTTPClientRegistryError.queueOverflow) {
                 try await server.send(message, to: client.id)
             }
+            #expect(await events.next() == .disconnected(client.id))
             #expect(try await request(
                 endpoint,
                 method: "GET",

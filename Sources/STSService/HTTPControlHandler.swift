@@ -16,16 +16,22 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
     private struct Response: Sendable {
         let status: HTTPResponseStatus
         let body: Data
+        let event: LoopbackEvent?
 
-        init(status: HTTPResponseStatus, body: Data = Data()) {
+        init(
+            status: HTTPResponseStatus,
+            body: Data = Data(),
+            event: LoopbackEvent? = nil
+        ) {
             self.status = status
             self.body = body
+            self.event = event
         }
     }
 
     private let sessionToken: String
     private let registry: HTTPClientRegistry
-    private let continuation: AsyncStream<LoopbackEvent>.Continuation
+    private let eventEmitter: LoopbackEventEmitter
     private let maxRequestBodyBytes: Int
     private var request: RequestState?
     private var isProcessing = false
@@ -33,12 +39,12 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
     init(
         sessionToken: String,
         registry: HTTPClientRegistry,
-        continuation: AsyncStream<LoopbackEvent>.Continuation,
+        eventEmitter: LoopbackEventEmitter,
         maxRequestBodyBytes: Int
     ) {
         self.sessionToken = sessionToken
         self.registry = registry
-        self.continuation = continuation
+        self.eventEmitter = eventEmitter
         self.maxRequestBodyBytes = maxRequestBodyBytes
     }
 
@@ -102,8 +108,11 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
 
         case (.POST, "/v1/client/open"):
             let client = await registry.openClient()
-            continuation.yield(.connected(client.id))
-            return jsonResponse(status: .created, value: client)
+            return jsonResponse(
+                status: .created,
+                value: client,
+                event: .connected(client.id)
+            )
 
         case (.POST, "/v1/message"):
             guard
@@ -116,8 +125,10 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
                 try await registry.recordActivity(for: clientID)
                 let data = Data(request.body.readableBytesView)
                 let message = try JSONDecoder.sts.decode(ClientMessage.self, from: data)
-                continuation.yield(.message(connectionID: clientID, message: message))
-                return Response(status: .accepted)
+                return Response(
+                    status: .accepted,
+                    event: .message(connectionID: clientID, message: message)
+                )
             } catch let error as HTTPClientRegistryError {
                 return response(for: error)
             } catch {
@@ -137,7 +148,10 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
                 return jsonResponse(status: .ok, value: events)
             } catch let error as HTTPClientRegistryError {
                 if error == .duplicatePoll || error == .cursorInvalid || error == .queueOverflow {
-                    continuation.yield(.disconnected(clientID))
+                    return Response(
+                        status: response(for: error).status,
+                        event: .disconnected(clientID)
+                    )
                 }
                 return response(for: error)
             } catch {
@@ -150,8 +164,10 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
             }
             do {
                 try await registry.closeClient(clientID)
-                continuation.yield(.disconnected(clientID))
-                return Response(status: .noContent)
+                return Response(
+                    status: .noContent,
+                    event: .disconnected(clientID)
+                )
             } catch let error as HTTPClientRegistryError {
                 return response(for: error)
             } catch {
@@ -178,10 +194,15 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
 
     private func jsonResponse<Value: Encodable>(
         status: HTTPResponseStatus,
-        value: Value
+        value: Value,
+        event: LoopbackEvent? = nil
     ) -> Response {
         do {
-            return Response(status: status, body: try JSONEncoder.sts.encode(value))
+            return Response(
+                status: status,
+                body: try JSONEncoder.sts.encode(value),
+                event: event
+            )
         } catch {
             return Response(status: .internalServerError)
         }
@@ -225,10 +246,11 @@ final class HTTPControlHandler: ChannelInboundHandler, @unchecked Sendable {
             buffer.writeBytes(response.body)
             channel.write(HTTPServerResponsePart.body(.byteBuffer(buffer)), promise: nil)
         }
-        channel.writeAndFlush(HTTPServerResponsePart.end(nil)).whenComplete { _ in
-            if !keepAlive {
-                channel.close(promise: nil)
+        channel.writeAndFlush(HTTPServerResponsePart.end(nil)).whenComplete { [eventEmitter] result in
+            if case .success = result, let event = response.event {
+                eventEmitter.emit(event)
             }
+            if !keepAlive { channel.close(promise: nil) }
         }
     }
 }

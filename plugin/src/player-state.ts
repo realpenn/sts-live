@@ -70,10 +70,7 @@ export type PlayerStateBridgeOptions = {
   snapshot: PlayerSnapshotSource;
   generation: number;
   send(message: ClientMessage): void;
-  onGenerationChange?: (
-    generation: number,
-    boundary: GenerationBoundary,
-  ) => void;
+  onGenerationBoundary?: (boundary: GenerationBoundary) => void;
   onPlayerStateChange?: () => void;
 };
 
@@ -207,15 +204,25 @@ export class PlayerStateBridge {
     return this.generation;
   }
 
+  setGeneration(generation: number): void {
+    requireSafeCounter(generation, "generation");
+    if (generation < this.generation) {
+      throw new RangeError("generation cannot move backward");
+    }
+    if (generation === this.generation) return;
+    this.generation = generation;
+    this.timeEventSequence = 0;
+  }
+
   start(): void {
     if (this.heartbeatTimer !== undefined || this.registrations.length > 0) return;
 
     this.subscribe("mpv.time-pos.changed", () => this.sendTimeAnchor());
-    this.subscribe("iina.file-loaded", () => this.advanceGeneration("file"));
-    this.subscribe("mpv.aid.changed", () => this.advanceGeneration("audio-track"));
-    this.subscribe("mpv.chapter.changed", () => this.advanceGeneration("chapter"));
+    this.subscribe("iina.file-loaded", () => this.reportBoundary("file"));
+    this.subscribe("mpv.aid.changed", () => this.reportBoundary("audio-track"));
+    this.subscribe("mpv.chapter.changed", () => this.reportBoundary("chapter"));
     this.subscribe("mpv.pause.changed", () => this.sendPauseAnchor());
-    this.subscribe("mpv.seek", () => this.handleSeekBoundary());
+    this.subscribe("mpv.seek", () => this.reportBoundary("seek"));
     for (const event of ["mpv.speed.changed", "mpv.volume.changed", "mpv.mute.changed"]) {
       this.subscribe(event, () => this.options.onPlayerStateChange?.());
     }
@@ -272,21 +279,8 @@ export class PlayerStateBridge {
     this.options.onPlayerStateChange?.();
   }
 
-  private handleSeekBoundary(): void {
-    this.advanceGeneration("seek");
-    const mediaTime = this.options.snapshot.mediaTime();
-    if (!Number.isFinite(mediaTime)) return;
-    this.options.send({
-      type: "transport.seek",
-      media_time: mediaTime,
-      generation_id: this.generation,
-    });
-  }
-
-  private advanceGeneration(boundary: GenerationBoundary): void {
-    this.generation = nextSafeCounter(this.generation, "generation");
-    this.timeEventSequence = 0;
-    this.options.onGenerationChange?.(this.generation, boundary);
+  private reportBoundary(boundary: GenerationBoundary): void {
+    this.options.onGenerationBoundary?.(boundary);
   }
 }
 

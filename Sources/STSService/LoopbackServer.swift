@@ -78,6 +78,7 @@ public actor LoopbackServer {
 
     private let sessionToken: String
     private let continuation: AsyncStream<LoopbackEvent>.Continuation
+    private let eventEmitter: LoopbackEventEmitter
     private let registry: HTTPClientRegistry
     private let maxRequestBodyBytes: Int
     private let leaseSweepInterval: Duration
@@ -108,6 +109,7 @@ public actor LoopbackServer {
         let stream = AsyncStream.makeStream(of: LoopbackEvent.self)
         events = stream.stream
         continuation = stream.continuation
+        eventEmitter = LoopbackEventEmitter(continuation: stream.continuation)
     }
 
     public func start() async throws -> LoopbackEndpoint {
@@ -118,7 +120,7 @@ public actor LoopbackServer {
 
         let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let sessionToken = self.sessionToken
-        let continuation = self.continuation
+        let eventEmitter = self.eventEmitter
         let registry = self.registry
         let maxRequestBodyBytes = self.maxRequestBodyBytes
         let childChannels = self.childChannels
@@ -136,7 +138,7 @@ public actor LoopbackServer {
                             HTTPControlHandler(
                                 sessionToken: sessionToken,
                                 registry: registry,
-                                continuation: continuation,
+                                eventEmitter: eventEmitter,
                                 maxRequestBodyBytes: maxRequestBodyBytes
                             ),
                             ChildChannelLifecycleHandler(registry: childChannels)
@@ -180,6 +182,9 @@ public actor LoopbackServer {
             try await registry.enqueue(message, for: connectionID)
         } catch HTTPClientRegistryError.clientNotFound {
             throw LoopbackServerError.connectionNotFound(connectionID)
+        } catch HTTPClientRegistryError.queueOverflow {
+            eventEmitter.emit(.disconnected(connectionID))
+            throw HTTPClientRegistryError.queueOverflow
         }
     }
 
@@ -225,7 +230,7 @@ public actor LoopbackServer {
 
     private func startLeaseSweep() {
         let registry = self.registry
-        let continuation = self.continuation
+        let eventEmitter = self.eventEmitter
         let interval = leaseSweepInterval
         leaseSweepTask = Task {
             while !Task.isCancelled {
@@ -233,10 +238,34 @@ public actor LoopbackServer {
                 guard !Task.isCancelled else { return }
                 let expired = await registry.expireInactiveClients()
                 for id in expired {
-                    continuation.yield(.disconnected(id))
+                    eventEmitter.emit(.disconnected(id))
                 }
             }
         }
+    }
+}
+
+final class LoopbackEventEmitter: @unchecked Sendable {
+    private let lock = NSLock()
+    private let continuation: AsyncStream<LoopbackEvent>.Continuation
+    private var connected: Set<LoopbackConnectionID> = []
+
+    init(continuation: AsyncStream<LoopbackEvent>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func emit(_ event: LoopbackEvent) {
+        let shouldYield = lock.withLock {
+            switch event {
+            case let .connected(id):
+                return connected.insert(id).inserted
+            case let .disconnected(id):
+                return connected.remove(id) != nil
+            case let .message(id, _):
+                return connected.contains(id)
+            }
+        }
+        if shouldYield { continuation.yield(event) }
     }
 }
 
