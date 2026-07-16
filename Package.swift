@@ -69,7 +69,13 @@ let package = Package(
             exclude: ["ONNXRuntimeBridge"],
             resources: [.process("Resources")]
         ),
-        .target(name: "STSSecurity"),
+        .target(
+            name: "STSSecurity",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("Security"),
+            ]
+        ),
         .target(
             name: "STSService",
             dependencies: [
