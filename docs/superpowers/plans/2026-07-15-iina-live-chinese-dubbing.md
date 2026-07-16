@@ -4,7 +4,7 @@
 
 **Goal:** 在 Apple M5 Max、macOS 26.5.2、IINA 1.4.4 环境中交付个人版 IINA 实时中文配音插件、本地 Swift 伴随服务、模型准入工具、自动化测试、安装脚本和安全说明。
 
-**Architecture:** 系统采用“IINA TypeScript 插件 + Swift 伴随服务 + Gemini Live Translation”三层结构。插件只负责播放器事件、状态展示和生命周期；伴随服务以协议模块、会话状态机、媒体与机器学习流水线、翻译适配器、时间轴与混音、持久缓存为边界，通过仅监听 `127.0.0.1` 的带令牌 WebSocket 通信。实施按五个可独立评审的串行 PR 推进，先建立可用假后端的端到端骨架，再接入真实音频模型、Gemini 和发布验收链路。
+**Architecture:** 系统采用“IINA TypeScript 插件 + Swift 伴随服务 + Gemini Live Translation”三层结构。插件只负责播放器事件、状态展示和生命周期；伴随服务以协议模块、会话状态机、媒体与机器学习流水线、翻译适配器、时间轴与混音、持久缓存为边界。IINA 插件与 sidecar 通过仅监听 `127.0.0.1` 的 HTTP/1.1 通信：认证 POST 发送控制消息，带游标长轮询接收有序事件；sidecar 与 Gemini Live Translation 的云端链路继续使用 WebSocket。实施按五个可独立评审的串行 PR 推进，先建立可用假后端的端到端骨架，再接入真实音频模型、Gemini 和发布验收链路。
 
 **Tech Stack:** Swift 6.3/SwiftPM、Swift Testing、AVFoundation/Core Audio/Core ML/Security、SwiftNIO 2.x、ONNX Runtime C/Objective-C API、TypeScript 5.x、Vitest、esbuild、IINA Plugin API 1.4、Node.js 22、FFmpeg 8.1.2、uv 管理的 Python 模型转换与基准环境。
 
@@ -16,6 +16,8 @@
 - 伴随服务正式运行时必须为 Swift 进程；Python 仅用于受 `uv.lock` 管理的模型转换、参考推理和基准校验。
 - 插件数据路径固定为 `@data/bin/sts-live-sidecar`、`@data/models/` 和 `@data/run/sidecar.json`；会合文件权限必须为 `0600`。
 - 服务只监听 `127.0.0.1` 随机端口；长期 API Key、ephemeral token、本机会话令牌不得进入 URL、命令行、环境变量、日志、缓存或诊断包。
+- IINA 本地控制链路固定使用认证 HTTP/1.1；`Info.json.allowedDomains` 只允许 `127.0.0.1`，所有请求携带 `Authorization: Bearer`，客户端标识和事件游标只进入请求头，不进入 URL。
+- 本地 HTTP 请求体上限为 256 KiB，不承载 PCM 或媒体文件；每个客户端至多一个最长 20 秒的事件长轮询，事件队列上限为 256 条，插件按序号去重后推进游标。
 - 默认目标缓冲为 8 秒，可配置 5—15 秒；低水位为 3 秒；保护暂停累计 15 秒仍未恢复时切回日语原声。
 - 每次文件载入、跳转、章节切换和音轨切换必须递增 `generation_id`；旧代次结果不得进入播放队列或缓存。
 - 漂移小于 80 ms 不处理，80—250 ms 平滑校正，连续两次超过 250 ms或单次超过 500 ms重新定位。
@@ -45,7 +47,7 @@
 | `Sources/STSModels/` | 声源分离、Silero VAD、YAMNet 内容路由接口及实现 |
 | `Sources/STSTranslation/` | `TranslationEngine`、Gemini Live 客户端、恢复与固定声线 |
 | `Sources/STSAudio/` | 时间伸缩、混音、Core Audio 播放和 CAF/ALAC 缓存 |
-| `Sources/STSService/` | 依赖装配、单活动会话协调、WebSocket 服务和生命周期 |
+| `Sources/STSService/` | 依赖装配、单活动会话协调、loopback HTTP 服务、客户端租约和生命周期 |
 | `Sources/STSLiveSidecar/` | `sts-live-sidecar` 可执行入口 |
 | `Sources/STSFakeGemini/` | 可脚本化的假 Gemini WebSocket 服务 |
 | `Tests/*Tests/` | 与各 Swift 模块一一对应的单元、协议和集成测试 |
@@ -70,6 +72,19 @@
 | 5 | `feat/end-to-end-release` | 18—20 | orchestration、installer、90-minute acceptance | 90 分钟、跳转隔离、内存、安全、主观样片全部达标 |
 
 每个 PR 从已合入的前序 PR 建立，不使用跨 PR 未提交依赖。每个任务对应一个或两个可回滚提交；模型二进制、API Key、真实媒体和用户缓存不进入 Git。PR 初始均以 draft 创建，任务验收完成后转为 ready，审查通过并保持线性历史后合入。
+
+## （三）2026年7月16日 HTTP 修订执行表
+
+用户已书面批准并确认设计规范第六章第（四）节及第十一章的 HTTP 兼容性修订。PR 1 已建立的 SwiftNIO WebSocket 管线只作为 loopback、认证、会合文件和进程生命周期的过渡实现；PR 2 的 Task 7 必须删除本地 WebSocket 升级路径并完成下表迁移，不能把 IINA 自带 WebSocket 服务端作为反向通道。Gemini 云端 WebSocket 不受影响。
+
+| 阶段 | 责任边界 | 交付物 | 验收门禁 | 提交 |
+|---|---|---|---|---|
+| 7A | Swift sidecar | 固定路由、认证、客户端租约、有序事件队列、20秒长轮询 | Swift HTTP 单元测试覆盖 200/201/202/204、401/400/404/409/410、5秒租约和256条队列 | `feat: replace local WebSocket transport with HTTP` |
+| 7B | IINA 插件 | `iina.http` 适配、认证头、客户端标识头、游标去重、健康检查 | Vitest 证明令牌及客户端标识不进 URL，重复事件不重复处理，连续故障恢复原声 | 同上 |
+| 7C | 生命周期装配 | `main.ts` 连接播放器桥、控制器和 generation 边界 | 文件/章节/音轨/seek 先保护暂停再换代；第二实例不静音 | `feat: wire IINA sidecar lifecycle` |
+| 7D | 跨语言契约 | `sts-fake-sidecar`、共享场景夹具、Swift/TypeScript 契约脚本 | 启用→8秒 ready→播放→seek→新 generation ready→shutdown 全链路通过 | 同上 |
+
+Task 7 的两个提交必须分别保持可构建、可测试和可回滚。PR 2 只有在 PR 1 合入后才变基到最新 `main`、推送为 draft；不得把未合入的 PR 1 提交重复带入 PR 2 正文范围。
 
 ---
 
@@ -406,6 +421,8 @@ git commit -m "feat: add media clock and translation scheduler"
 
 ### Task 5: 建立带令牌的 loopback WebSocket 服务和生命周期
 
+> **迁移说明：** 本任务记录 PR 1 已完成并进入审查的过渡实现。`LoopbackServer`、`LocalAuthorization`、`RendezvousStore`、`ClientLease` 和进程退出语义继续复用；WebSocket upgrade、帧处理器和 `NIOWebSocket` 依赖必须由 Task 7A 的 HTTP 实现替换，不能进入最终发布链路。
+
 **Files:**
 - Modify: `Package.swift`
 - Create: `Sources/STSService/LoopbackServer.swift`
@@ -560,73 +577,148 @@ git add plugin
 git commit -m "feat: add IINA player bridge and settings"
 ```
 
-### Task 7: 实现插件侧服务启动、健康检查、崩溃恢复和降级
+### Task 7: 迁移本地 HTTP 传输并完成插件生命周期装配
 
 **Files:**
-- Create: `plugin/src/sidecar.ts`
-- Create: `plugin/src/client.ts`
-- Create: `plugin/src/session-controller.ts`
-- Create: `plugin/src/redactor.ts`
-- Create: `plugin/test/sidecar.test.ts`
-- Create: `plugin/test/session-controller.test.ts`
-- Create: `Sources/STSService/FakeSidecar.swift`
-- Create: `Tests/STSServiceTests/PluginContractTests.swift`
 - Modify: `Package.swift`
+- Modify: `Sources/STSService/LoopbackServer.swift`
+- Create: `Sources/STSService/HTTPClientRegistry.swift`
+- Create: `Sources/STSService/HTTPControlHandler.swift`
+- Create: `Sources/STSService/FakeSidecar.swift`
+- Create: `Sources/STSFakeSidecar/main.swift`
+- Modify: `Tests/STSServiceTests/LoopbackServerTests.swift`
+- Create: `Tests/STSServiceTests/HTTPClientRegistryTests.swift`
+- Create: `Tests/STSServiceTests/PluginContractTests.swift`
+- Modify: `plugin/Info.json`
+- Modify: `plugin/src/main.ts`
+- Modify: `plugin/src/client.ts`
+- Modify: `plugin/src/player-state.ts`
+- Modify: `plugin/src/session-controller.ts`
+- Modify: `plugin/src/sidecar.ts`
+- Create: `plugin/src/http-wire.ts`
+- Modify: `plugin/test/client.test.ts`
+- Create: `plugin/test/http-client.test.ts`
+- Modify: `plugin/test/session-controller.test.ts`
+- Create: `plugin/test/main.test.ts`
+- Create: `Fixtures/protocol/plugin-contract.json`
+- Create: `scripts/test-plugin-contract.sh`
 
 **Interfaces:**
-- Consumes: `@data/bin/sts-live-sidecar`, `@data/run/sidecar.json`, WebSocket client, IINA `utils.exec`
-- Produces: authenticated health check; at most one restart after 1 second; deterministic original-audio recovery
+- Consumes: `@data/bin/sts-live-sidecar`、`@data/run/sidecar.json`、IINA `utils.exec`、IINA `iina.http`、`ClientMessage`、`ServerMessage`
+- Produces: authenticated HTTP health/open/message/events/close exchange; ordered at-least-once event delivery; at most one restart after 1 second; deterministic generation isolation and original-audio recovery
 
-- [ ] **Step 1: 写缺失二进制、健康检查和双崩溃测试**
+固定 HTTP 契约如下，所有路由只使用会合文件中的 `http://127.0.0.1:<port>` 基址：
+
+| Method | Path | Required headers | Success |
+|---|---|---|---|
+| `GET` | `/v1/health` | `Authorization` | `200` + sidecar 状态 |
+| `POST` | `/v1/client/open` | `Authorization` | `201` + `{client_id,next_sequence}` |
+| `POST` | `/v1/message` | `Authorization`、`X-STS-Client-ID`、`Content-Type: application/json` | `202` |
+| `GET` | `/v1/events` | `Authorization`、`X-STS-Client-ID`、`X-STS-Event-Cursor` | `200` + `{events,next_sequence}` |
+| `POST` | `/v1/client/close` | `Authorization`、`X-STS-Client-ID` | `204` |
+
+认证失败返回 `401`，非法 JSON/Header 返回 `400`，租约不存在返回 `404`，重复在途轮询返回 `409`，事件溢出或游标越界返回 `410`。客户端连续5秒没有认证活动且没有在途长轮询时失效；`GET /v1/health` 不续租。服务端事件序号严格递增，队列最多256条；重复游标允许重放，插件完成消息校验和处理后才推进游标。
+
+- [ ] **Step 1: 为 Swift HTTP 注册表和固定路由编写失败测试**
+
+在 `HTTPClientRegistryTests.swift` 先覆盖创建/关闭租约、严格递增序号、相同游标重放、单在途轮询、256条队列上限、5秒租约和健康检查不续租；在 `LoopbackServerTests.swift` 用真实 loopback HTTP 请求覆盖五条成功路由及 `401/400/404/409/410`。
+
+```swift
+@Test func duplicateCursorReplaysTheSameEvent() async throws {
+    let registry = HTTPClientRegistry(clock: clock.now)
+    let client = await registry.openClient()
+    try await registry.enqueue(
+        .sessionReady(.init(playableStart: 12, coverageEnd: 20, generationID: 1)),
+        for: client.id
+    )
+    let first = try await registry.events(for: client.id, after: 0)
+    let replay = try await registry.events(for: client.id, after: 0)
+    #expect(first == replay)
+    #expect(first.nextSequence == 1)
+}
+```
+
+Run: `swift test --filter 'HTTPClientRegistryTests|LoopbackServerTests'`
+
+Expected: FAIL，提示 HTTP 注册表和路由尚未定义或 WebSocket 断言不再成立。
+
+- [ ] **Step 2: 实现 Swift HTTP 服务并删除本地 WebSocket 管线**
+
+`HTTPClientRegistry` 负责进程内租约、最长20秒的单在途长轮询、序号、重放窗口、队列上限和失效通知；`HTTPControlHandler` 负责认证、256 KiB body 限制、固定路由和 JSON 编解码。`LoopbackServer.events` 继续向 `main.swift` 暴露 `.connected`、`.message`、`.disconnected`，`send(_:to:)` 改为入队事件，使现有单会话协调器不感知传输变化。停止服务时完成所有在途请求，不输出令牌、客户端标识、路径或正文。
+
+Run: `swift test --filter 'STSServiceTests|STSSecurityTests|STSProtocolTests'`
+
+Expected: PASS；`Package.swift` 不再依赖 `NIOWebSocket`，loopback 只绑定 `127.0.0.1`。
+
+- [ ] **Step 3: 为 IINA HTTP 客户端编写失败测试**
+
+在 `http-client.test.ts` 以假的 `iina.http` 端口验证固定 URL、认证头、JSON Content-Type、客户端标识头、单长轮询、重复序号去重、游标只在成功处理后推进、关闭租约和连续错误通知；保留并扩展缺失二进制、会合轮询、脱敏和双崩溃测试。
 
 ```ts
-it("restarts once then leaves original audio active", async () => {
-  const harness = sidecarHarness({ exits: [1, 1] });
-  await harness.enable();
-  await harness.advanceBy(1000);
-  expect(harness.execCount).toBe(2);
-  expect(harness.player.muted).toBe(false);
-  expect(harness.state).toBe("original_fallback");
+it("keeps credentials and cursor out of every URL", async () => {
+  const client = await openHTTPClient(fakeHTTP, rendezvous);
+  await client.send(sessionOpen);
+  await client.pollOnce();
+  expect(fakeHTTP.urls).toEqual([
+    "http://127.0.0.1:54321/v1/client/open",
+    "http://127.0.0.1:54321/v1/message",
+    "http://127.0.0.1:54321/v1/events",
+  ]);
+  expect(fakeHTTP.urls.join(" ")).not.toContain(rendezvous.session_token);
+  expect(fakeHTTP.urls.join(" ")).not.toContain(client.id);
 });
 ```
 
-- [ ] **Step 2: 运行测试并确认失败**
+Run: `npm --prefix plugin test -- client.test.ts http-client.test.ts sidecar.test.ts session-controller.test.ts`
 
-Run: `npm --prefix plugin test -- sidecar.test.ts session-controller.test.ts`
+Expected: FAIL，提示 HTTP 客户端工厂、线格式或轮询方法未定义。
 
-Expected: FAIL，提示控制器未定义。
+- [ ] **Step 4: 实现 `iina.http` 适配并提交传输迁移**
 
-- [ ] **Step 3: 实现安全启动和会合文件轮询**
+`http-wire.ts` 定义事件包和严格解析器；`client.ts` 实现 `IINAHTTPHealthProbe`、`IINAHTTPSidecarClientFactory` 和串行长轮询。所有请求带认证头，客户端标识和游标只进入 Header；`POST /v1/message` 显式使用 `application/json`。`Info.json.allowedDomains` 精确设置为 `["127.0.0.1"]`。
 
-```ts
-const binary = utils.resolvePath("@data/bin/sts-live-sidecar");
-if (!utils.fileInPath(binary)) throw stableError("sidecar_unavailable");
-const process = utils.exec(
-  binary,
-  ["--rendezvous", utils.resolvePath("@data/run/sidecar.json")],
-  undefined,
-  chunk => console.log(redact(chunk)),
-  chunk => console.error(redact(chunk))
-);
-```
+Run: `swift test && npm --prefix plugin run typecheck && npm --prefix plugin test && npm --prefix plugin run build`
 
-命令行只传会合文件和非敏感选项；读取会合文件后以 `Authorization: Bearer` 请求头做健康检查。
-
-- [ ] **Step 4: 实现会话所有权、generation 递增和原声恢复**
-
-第二个播放器实例收到 `session_in_use` 后不得静音；文件、章节、音轨或 seek 事件先暂停并递增 generation，再发送 `transport.seek`。连续 3 个 1 秒心跳丢失时立即恢复原声、删除失效会合文件、1 秒后只重启一次。
-
-- [ ] **Step 5: 用 Swift 假服务执行插件契约测试**
-
-Run: `swift run sts-fake-sidecar --scenario Fixtures/protocol/plugin-contract.json & npm --prefix plugin test -- session-controller.test.ts`
-
-Expected: 启用→8 秒 ready→播放→seek→新 generation ready→shutdown 全链路 PASS。
-
-- [ ] **Step 6: 提交生命周期**
+Expected: PASS；仓库搜索不到本地 WebSocket upgrade 或插件 WebSocket 客户端路径，Gemini/FakeGemini 的 WebSocket 保留。
 
 ```bash
-git add plugin Sources/STSService Tests/STSServiceTests Package.swift Fixtures/protocol
-git commit -m "feat: manage sidecar lifecycle from IINA"
+git add Package.swift Package.resolved Sources/STSService Tests/STSServiceTests plugin/Info.json plugin/src/client.ts plugin/src/http-wire.ts plugin/test/client.test.ts plugin/test/http-client.test.ts
+git commit -m "feat: replace local WebSocket transport with HTTP"
+```
+
+- [ ] **Step 5: 用失败测试固定 `main.ts` 的生命周期和 generation 装配**
+
+`main.test.ts` 覆盖启用门禁、保存原音频、HTTP 建链后发送 `session.open`、ready 后静音并恢复播放、用户关闭恢复原状态；`session-controller.test.ts` 覆盖第二实例 `session_in_use` 不静音，文件/章节/音轨/seek 先进入保护暂停再递增 generation，连续3次健康失败后恢复原声、清理失效会合文件、1秒后最多重启一次。
+
+Run: `npm --prefix plugin test -- main.test.ts player-state.test.ts session-controller.test.ts`
+
+Expected: FAIL，提示生产入口尚未装配 HTTP 工厂或 generation 回调。
+
+- [ ] **Step 6: 装配播放器桥、控制器和恢复边界**
+
+`main.ts` 创建 `SidecarManager`、HTTP health/client factory、`SessionController` 和 `PlayerStateBridge`。控制器是 generation 的唯一所有者；播放器桥只上报边界事件，控制器先暂停和保护原声，再发送新 generation 的 `transport.seek` 或 `session.open`。控制器每次内部重启通过 `onGenerationChange` 同步播放器桥。速度变为非 `1.0×`、用户关闭、进程退出或不可恢复错误都必须停止中文输出并精确恢复原音轨、音量和静音状态。
+
+Run: `npm --prefix plugin run typecheck && npm --prefix plugin test && npm --prefix plugin run build`
+
+Expected: PASS；生产 `main.ts` 不再使用空客户端或测试桩。
+
+- [ ] **Step 7: 实现 Swift 假 sidecar 和跨语言契约夹具**
+
+`sts-fake-sidecar --scenario Fixtures/protocol/plugin-contract.json` 使用与生产相同的 HTTP 服务：收到 `session.open` 后依次发送 `prebuffering` 和覆盖 `media_time + 8` 的 `ready`；收到 seek 后以新 generation 发送 `relocating` 和 `ready`；收到 `service.shutdown` 后关闭租约并退出。`scripts/test-plugin-contract.sh` 构建假服务后运行 Swift 契约测试和插件契约测试，不后台遗留进程。
+
+Run: `scripts/test-plugin-contract.sh`
+
+Expected: 启用→8秒 ready→播放→seek→新 generation ready→shutdown 全链路 PASS。
+
+- [ ] **Step 8: 验证并提交生命周期装配**
+
+Run: `swift test && npm --prefix plugin run typecheck && npm --prefix plugin test && npm --prefix plugin run build && scripts/test-plugin-contract.sh && git diff --check`
+
+Expected: 全部 PASS；失败日志经过脱敏，工作树只包含 Task 7C—7D 文件。
+
+```bash
+git add Package.swift Sources/STSService Sources/STSFakeSidecar Tests/STSServiceTests plugin Fixtures/protocol scripts/test-plugin-contract.sh
+git commit -m "feat: wire IINA sidecar lifecycle"
 ```
 
 ---
@@ -1426,17 +1518,20 @@ PR 正文必须包含：本 PR 对应的 spec 章节、明确不包含的后续�
 
 1. **规范覆盖：** 计划已覆盖插件、伴随服务、服务生命周期、协议、安全、媒体解码、模型准入、VAD、YAMNet、Gemini、声线兜底、同步、混音、缓存、降级、安装、自动化、真实 API 和主观验收。
 2. **范围控制：** 未纳入浏览器/流媒体、DRM、非 1.0×、逐角色拆轨、声音克隆、中文演唱、公开分发签名公证或常驻后台服务。
-3. **接口一致性：** 全链路统一使用 `generationID: UInt64`；音频格式在 16 kHz 输入、24 kHz Gemini 输出和 48 kHz stereo 总线之间明确转换；插件线格式统一为 `snake_case`。
+3. **接口一致性：** 全链路统一使用 `generationID: UInt64`；音频格式在 16 kHz 输入、24 kHz Gemini 输出和 48 kHz stereo 总线之间明确转换；插件线格式统一为 `snake_case`。本地控制统一使用 HTTP 固定路由，`client_id` 和事件游标只进入 Header，消息正文继续复用既有 JSON 协议；只有 Gemini 云端链路保留 WebSocket。
 4. **工程门禁：** 声源分离和内容路由门槛失败均停止推进，不通过降低指标绕过；真实 API 长片测试必须单独确认费用。
 5. **已知环境事项：** 当前机器有 Swift 6.3.3 Command Line Tools、Node 22.22.2、FFmpeg 8.1.2 和 IINA CLI，但 `xcodebuild` 指向 Command Line Tools；若模型转换或 GUI 框架构建实际要求完整 Xcode，安装完整 Xcode 将作为执行期外部前置条件记录，不从脚本静默安装。
 
 # 九、参考资料
 
 1. 项目唯一设计依据：`docs/superpowers/specs/2026-07-15-iina-live-chinese-dubbing-design.md`。
-2. IINA Plugin API，插件结构、权限、播放器事件、WebSocket 和工具接口：<https://docs.iina.io/>。
+2. IINA Plugin API，插件结构、权限、播放器事件、HTTP、WebSocket 和工具接口：<https://docs.iina.io/>。
 3. Gemini Live Translation，模型、音频格式和受约束 ephemeral token：<https://ai.google.dev/gemini-api/docs/live-api/live-translate>。
 4. Gemini Live API Session Management，连接时限、会话恢复和 `GoAway`：<https://ai.google.dev/gemini-api/docs/live-api/session-management>。
-5. SwiftNIO 官方仓库，loopback HTTP/WebSocket server 基础：<https://github.com/apple/swift-nio>。
+5. SwiftNIO 官方仓库，loopback HTTP server 基础：<https://github.com/apple/swift-nio>。
 6. ONNX Runtime Objective-C API，Swift bridge 和 Core ML execution provider：<https://onnxruntime.ai/docs/get-started/with-obj-c.html>。
 7. Silero VAD 官方仓库及 v6 模型说明：<https://github.com/snakers4/silero-vad>。
 8. TensorFlow YAMNet 官方实现与类别映射：<https://github.com/tensorflow/models/tree/master/research/audioset/yamnet>。
+9. IINA HTTP API 类型定义，自定义 Header 与 GET/POST 客户端能力：<https://docs.iina.io/interfaces/IINA.API.HTTP.html>。
+10. IINA HTTP API 实现源码，`allowedDomains` 与自定义 Header 约束：<https://github.com/iina/iina/blob/develop/iina/JavascriptAPIHttp.swift>。
+11. IINA WebSocket API 实现源码，确认 1.4.4 插件接口仅提供服务端能力：<https://github.com/iina/iina/blob/develop/iina/JavascriptAPIWebSocket.swift>。
