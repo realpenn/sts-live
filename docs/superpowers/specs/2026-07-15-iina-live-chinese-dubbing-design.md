@@ -113,7 +113,7 @@
 ## （二）环境约束
 
 1. 首版可以直接依赖本机现有 FFmpeg 8.1.2。
-2. 本地伴随服务正式方向采用 Swift，负责 Core Audio、Keychain、WebSocket、状态机和进程管理。
+2. 本地伴随服务正式方向采用 Swift，负责 Core Audio、Keychain、本机 loopback HTTP、状态机和进程管理；Gemini Live Translation 仍使用云端 WebSocket。
 3. 声源分离优先采用 Core ML/Metal 后端。模型必须通过本规范规定的性能和样片质量门槛后方可进入主链路。
 4. VAD 采用 Silero VAD v6 ONNX，Swift 服务通过 ONNX Runtime 调用；内容分类采用 YAMNet 1 的 Core ML 转换版本。
 5. 如验证阶段确需 Python，只能使用项目受管的隔离运行环境，不得依赖 macOS 自带 Python 3.9.6。
@@ -159,12 +159,24 @@ IINA 插件运行在各播放器实例中。本地伴随服务是单独的 Swift
 
 1. 个人版安装脚本将签名或本地构建的伴随服务放入插件数据目录 `@data/bin/sts-live-sidecar`，模型放入 `@data/models/`；IINA 插件本身不在运行时下载或替换可执行文件。
 2. 插件通过 `utils.resolvePath("@data/bin/sts-live-sidecar")` 获得绝对路径，先用 `utils.fileInPath` 校验，再以 `utils.exec` 启动；`Info.json` 必须声明 `file-system` 权限。
-3. 启动参数只包含会合文件路径和非敏感运行选项，不包含 API Key、短期令牌或本机 WebSocket 会话令牌。
+3. 启动参数只包含会合文件路径和非敏感运行选项，不包含 API Key、短期令牌或本机 HTTP 会话令牌。
 4. 伴随服务在 `@data/run/sidecar.json` 原子写入权限为0600的会合文件，内容包括随机端口、进程标识和一次性本机会话令牌；插件须完成带令牌的健康检查后才视为连接成功。
 5. `utils.exec` 的进程句柄、标准输出和标准错误钩子由插件持有；输出进入日志前必须经过脱敏过滤。
 6. 用户关闭配音时，插件发送 `service.shutdown`。没有活动客户端或媒体会话持续60秒时，伴随服务自行退出并删除会合文件。
 7. 伴随服务崩溃时，IINA 插件是唯一重启责任方：先恢复日语原声并清理失效会合文件，再按1秒退避自动重启一次；同一播放器会话再次崩溃后不再自动重启。
 8. 首版不安装 launchd、Login Item 或常驻后台代理，避免产生第二套生命周期和重启策略。
+
+## （四）IINA 插件 API 兼容性修订
+
+根据 IINA 1.4.4 官方插件类型定义和实现源码，`iina.ws` 只提供 WebSocket 服务端能力，不提供客户端连接方法，也不能为客户端握手设置 `Authorization` 请求头；`iina.http` 则提供带自定义请求头的 GET、POST 等客户端请求能力。为保持 sidecar 只监听 `127.0.0.1`、令牌只进入认证请求头以及插件拥有唯一重启责任方等既定安全边界，2026年7月16日批准将“IINA 插件作为本地 WebSocket 客户端”修订为“认证 HTTP POST + 带游标长轮询”。
+
+本次修订只影响 IINA 插件与本地 sidecar 之间的传输实现，不改变下列事项：
+
+1. 会合文件路径、0600权限、随机端口、进程标识和一次性本机会话令牌。
+2. `session.open`、`transport.*`、`player.*`、`session.*` 等 JSON 消息及其 generation 规则。
+3. 连续3次健康检查失败后的原声恢复、1秒退避和最多自动重启1次。
+4. Gemini Live Translation 的云端 WebSocket、ephemeral token 和音频协议。
+5. 本地服务只绑定 `127.0.0.1`；不启用 IINA 自带的 WebSocket 服务端，不把监听端口暴露到局域网。
 
 # 七、端到端数据流
 
@@ -173,7 +185,7 @@ IINA 插件运行在各播放器实例中。本地伴随服务是单独的 Swift
 1. 用户在 IINA 中启用“实时中文配音”。
 2. 插件保存当前音轨、音量和静音状态，暂停视频。
 3. 插件确认本地文件路径、媒体时间和1.0×速度，并读取 `core.audio.currentTrack.id`、`lang` 和标题。`lang` 为 `ja` 或 `jpn` 时直接继续；语言不是日语或元数据缺失时，列出音轨并阻止自动启动，直至用户明确选择或确认日语音轨。
-4. 插件按照第六章第（三）节定位、启动或连接本地伴随服务，通过本机 WebSocket 创建新会话并分配 `generation_id`。
+4. 插件按照第六章第（三）节定位、启动或连接本地伴随服务，通过认证 HTTP 创建客户端租约和媒体会话并分配 `generation_id`。
 5. 媒体读取器从当前媒体时间开始解码，输出48 kHz立体声 PCM 和源时间戳。
 6. 声源分离器生成对齐的“人声候选”与“音乐/音效底轨”。
 7. 内容路由器将片段标记为对白、演唱或非人声。
@@ -323,27 +335,41 @@ IINA 插件运行在各播放器实例中。本地伴随服务是单独的 Swift
 
 ## （一）通信方式
 
-IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 WebSocket 通信。服务启动后创建权限为0600的会合文件，记录随机端口、进程标识和一次性会话令牌。插件读取会合文件后连接；令牌不写入日志。
+IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服务启动后创建权限为0600的会合文件，记录随机端口、进程标识和一次性会话令牌。插件读取会合文件后，所有请求均使用 `Authorization: Bearer <local-session-token>`；令牌不得进入 URL、请求体、命令行、环境变量或日志。`Info.json` 的 `allowedDomains` 只声明 `127.0.0.1`，不使用通配符或 `localhost`。
+
+插件向服务发送消息时使用认证 POST；服务向插件发送消息时使用带游标长轮询。插件保持至多1个在途事件轮询，请求最长等待20秒；有事件、服务关闭或租约失效时立即返回。插件同时按1秒周期发送播放器心跳并执行独立健康检查，长轮询不承担存活判断。`POST /v1/message` 必须显式设置 `Content-Type: application/json`，使 IINA HTTP API 将消息对象编码为 JSON，而非表单数据。
+
+| 方法 | 固定路径 | 附加请求头 | 成功响应 | 用途 |
+|---|---|---|---|---|
+| GET | `/v1/health` | 仅认证头 | 200 + 状态对象 | sidecar 存活和认证检查 |
+| POST | `/v1/client/open` | 仅认证头 | 201 + `client_id`、初始游标 | 创建进程内客户端租约 |
+| POST | `/v1/message` | `X-STS-Client-ID` | 202 | 发送一个 `ClientMessage` JSON 对象 |
+| GET | `/v1/events` | `X-STS-Client-ID`、`X-STS-Event-Cursor` | 200 + 事件包 | 长轮询接收有序服务消息 |
+| POST | `/v1/client/close` | `X-STS-Client-ID` | 204 | 主动释放客户端租约 |
+
+`client_id` 由 sidecar 随机签发，只保存在插件进程内；它不是认证凭据，但同样不得进入 URL。事件响应格式固定为 `{ "events": [{ "sequence": 1, "message": { ... } }], "next_sequence": 1 }`。服务按客户端维护严格递增序号和最多256条待取事件；插件只在消息完成校验和处理后推进游标。重复游标允许重放，插件按序号去重，因此交付语义为“有序、至少一次”。队列溢出、游标越界或重复在途轮询均关闭该客户端租约，由插件进入既定原声恢复和重连流程。
+
+除健康检查外，任一客户端连续5秒既没有认证请求、也没有在途事件长轮询，即视为失联；事件长轮询以及 `player.heartbeat` 均续租。认证失败返回401，非法 JSON 或 Header 返回400，租约不存在返回404，重复轮询返回409，事件队列溢出返回410。错误响应和日志不得回显令牌、客户端标识、完整文件路径或消息正文。请求体上限为256 KiB，首版本地控制协议不传输 PCM 或媒体文件。
 
 ## （二）主要消息
 
-| 方向 | 消息 | 关键字段 |
-|---|---|---|
-| 插件→服务 | `session.open` | 文件路径、音轨、媒体时间、目标语言、代次 |
-| 插件→服务 | `transport.pause/resume` | 媒体时间、代次 |
-| 插件→服务 | `transport.seek` | 新媒体时间、新代次 |
-| 插件→服务 | `player.time` | `time-pos`、事件序号、代次 |
-| 插件→服务 | `player.heartbeat` | 暂停、音量、静音、速度、最后时间事件序号、代次 |
-| 服务→插件 | `session.state` | 当前状态、缓冲水位、降级原因 |
-| 服务→插件 | `session.ready` | 可播放起点、覆盖终点、代次 |
-| 服务→插件 | `session.error` | 稳定错误码、是否可重试、用户提示 |
+| 方向 | HTTP承载 | 消息 | 关键字段 |
+|---|---|---|---|
+| 插件→服务 | `POST /v1/message` | `session.open` | 文件路径、音轨、媒体时间、目标语言、代次 |
+| 插件→服务 | `POST /v1/message` | `transport.pause/resume` | 媒体时间、代次 |
+| 插件→服务 | `POST /v1/message` | `transport.seek` | 新媒体时间、新代次 |
+| 插件→服务 | `POST /v1/message` | `player.time` | `time-pos`、事件序号、代次 |
+| 插件→服务 | `POST /v1/message` | `player.heartbeat` | 暂停、音量、静音、速度、最后时间事件序号、代次 |
+| 服务→插件 | `GET /v1/events` | `session.state` | 当前状态、缓冲水位、降级原因 |
+| 服务→插件 | `GET /v1/events` | `session.ready` | 可播放起点、覆盖终点、代次 |
+| 服务→插件 | `GET /v1/events` | `session.error` | 稳定错误码、是否可重试、用户提示 |
 
 ## （三）凭据与日志
 
 1. 长期 API Key 由本地服务写入和读取 macOS Keychain，仅在兑换 ephemeral token 的 HTTPS 请求期间进入进程内存，使用完成后立即释放引用。
 2. 兑换请求通过 `x-goog-api-key` 请求头发送长期 Key；Live WebSocket 只通过 `Authorization: Token <ephemeral-token>` 请求头发送短期令牌。两类凭据均不进入 URL、命令行参数、环境变量或会合文件。
 3. 日志不得包含 API Key、ephemeral token、认证请求头、完整音频数据或完整输入、输出转写。
-4. 自定义诊断包不得收集原始 WebSocket 帧、HTTP/WSS 请求头、URLSession/Network.framework 调试转储或进程内存转储。
+4. 自定义诊断包不得收集本地控制请求正文、Gemini 原始 WebSocket 帧、HTTP/WSS 请求头、URLSession/Network.framework 调试转储或进程内存转储。
 5. 默认日志仅记录时间、状态、稳定错误码、缓冲水位、代次和耗时；所有 URL 只保留主机名和稳定接口名，不记录查询参数。
 6. 用户主动开启诊断模式时，可记录截断且脱敏的转写片段；诊断模式默认关闭。
 
@@ -452,7 +478,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 WebSocket 通信。服
 3. **媒体测试：** 使用固定短样片验证音轨语言元数据、非日语阻断、音轨选择、解码起点、暂停恢复、连续跳转和章节跳转。
 4. **混音测试：** 检查输出峰值、爆音、分片边界、交叉淡化、重采样和时间伸缩；对白衰减在加入中文语音前的背景底轨上测量，以已知独立日语对白 stem 为参考。
 5. **长片测试：** 连续播放不少于90分钟，强制每9分钟轮换连接并至少注入一次 `GoAway`；连接切换期间不得出现翻译片段丢失、重复、错序或可感知的中文音频断裂。
-6. **安全测试：** 扫描配置、缓存、日志、进程参数和自定义诊断包，确认不存在 API Key、ephemeral token、认证请求头或原始 WebSocket 帧。
+6. **安全测试：** 扫描配置、缓存、日志、进程参数和自定义诊断包，确认不存在 API Key、ephemeral token、认证请求头、本地控制请求正文或 Gemini 原始 WebSocket 帧。
 
 ## （三）主观样片
 
@@ -482,13 +508,14 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 WebSocket 通信。服
 | 演唱识别错误 | 歌曲被当作对白朗读 | 低置信度时优先保留原声 |
 | 云端费用不可控 | 长时间播放费用增加 | 缓存、转写开关、会话压缩、后续增加用量展示 |
 | IINA 插件 API 不提供 PCM 回调 | 纯插件无法完成音频链路 | 独立本地伴随服务承担解码和播放 |
+| IINA `iina.ws` 仅提供服务端能力 | 插件无法按原设计作为带认证头的 WebSocket 客户端 | 本地控制链路改用 `iina.http` 的认证 POST 与长轮询，Gemini WebSocket 不变 |
 | 本地 Core Audio 与 IINA 时钟分离 | 可能产生长期漂移 | 事件驱动 `time-pos`、Core Audio 单调样本时钟、阈值校正和强制重缓冲 |
 
 # 十七、首版交付范围
 
 首版设计完成后，实施工作应形成以下交付物：
 
-1. IINA 插件包：菜单、设置、播放状态桥、WebSocket 客户端和状态提示。
+1. IINA 插件包：菜单、设置、播放状态桥、认证 HTTP 客户端、长轮询事件接收和状态提示。
 2. Swift 本地伴随服务：媒体读取、分离接口、内容路由、Gemini 适配器、调度、混音、Keychain、缓存和错误恢复。
 3. 声源分离基准工具及固定样片测试方法。
 4. 假 Gemini WebSocket 服务及自动化故障测试。
@@ -499,7 +526,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 WebSocket 通信。服
 
 # 十八、参考资料
 
-1. IINA Plugin API，包含播放器控制、事件、WebSocket、工具和外部音轨等插件接口：<https://docs.iina.io/>
+1. IINA Plugin API，包含播放器控制、事件、HTTP、WebSocket、工具和外部音轨等插件接口：<https://docs.iina.io/>
 2. IINA Getting Started，包含播放器实例与插件入口点说明：<https://docs.iina.io/pages/getting-started.html>
 3. IINA Creating Plugins，包含 IINA 1.4 插件创建、打包和加载方式：<https://docs.iina.io/pages/creating-plugins>
 4. Google AI for Developers，Live Translation with Gemini Live API，包含 `gemini-3.5-live-translate-preview`、目标语言和实时音频格式：<https://ai.google.dev/gemini-api/docs/live-api/live-translate>
@@ -511,3 +538,6 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 WebSocket 通信。服
 10. IINA Utils API，包含 `resolvePath`、`fileInPath`、`exec` 和 Keychain 接口：<https://docs.iina.io/interfaces/IINA.API.Utils>
 11. IINA Track API，包含音轨 `id`、`lang` 和标题字段：<https://docs.iina.io/interfaces/IINA.Track.html>
 12. Gemini Live API WebSockets Reference，包含 AuthTokenService 和 `BidiGenerateContentConstrained`：<https://ai.google.dev/api/live>
+13. IINA HTTP API，包含自定义请求头和 GET、POST 等客户端请求：<https://docs.iina.io/interfaces/IINA.API.HTTP.html>
+14. IINA WebSocket API 实现源码，证明插件接口仅暴露服务端创建、监听和发送能力：<https://github.com/iina/iina/blob/develop/iina/JavascriptAPIWebSocket.swift>
+15. IINA HTTP API 实现源码，证明请求由 `allowedDomains` 约束并支持自定义请求头：<https://github.com/iina/iina/blob/develop/iina/JavascriptAPIHttp.swift>
