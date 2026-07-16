@@ -37,12 +37,22 @@ let package = Package(
             url: "https://github.com/apple/swift-nio.git",
             exact: "2.101.3"
         ),
+        .package(
+            url: "https://github.com/kylehowells/demucs-mlx-swift",
+            revision: "ed90a439e17be1859ce3831e27d1a1ae3f101270"
+        ),
     ],
     targets: [
         .target(name: "STSProtocol"),
         .target(name: "STSCore", dependencies: ["STSProtocol"]),
         .target(name: "STSMedia"),
-        .target(name: "STSModels", dependencies: ["STSMedia"]),
+        .target(
+            name: "STSModels",
+            dependencies: [
+                "STSMedia",
+                .product(name: "DemucsMLX", package: "demucs-mlx-swift"),
+            ]
+        ),
         .target(name: "STSSecurity"),
         .target(
             name: "STSService",

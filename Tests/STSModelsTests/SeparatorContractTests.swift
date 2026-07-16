@@ -72,6 +72,77 @@ struct SeparatorContractTests {
         #expect(status.blockers.contains(.metalCompilerUnavailable))
         #expect(status.blockers.contains(.coreMLCompilerUnavailable))
     }
+
+    @Test func fullXcodeToolchainLayoutIsAccepted() throws {
+        let developerDirectory = FileManager.default.temporaryDirectory
+            .appending(path: UUID().uuidString)
+            .appending(path: "Xcode.app/Contents/Developer")
+        let executables = [
+            developerDirectory.appending(path: "usr/bin/xcodebuild"),
+            developerDirectory.appending(
+                path: "Toolchains/XcodeDefault.xctoolchain/usr/bin/metal"
+            ),
+            developerDirectory.appending(
+                path: "Toolchains/XcodeDefault.xctoolchain/usr/bin/coremlcompiler"
+            ),
+        ]
+        defer {
+            try? FileManager.default.removeItem(
+                at: developerDirectory.deletingLastPathComponent().deletingLastPathComponent()
+            )
+        }
+        for executable in executables {
+            try FileManager.default.createDirectory(
+                at: executable.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            #expect(FileManager.default.createFile(atPath: executable.path, contents: Data()))
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o755],
+                ofItemAtPath: executable.path
+            )
+        }
+
+        let status = ModelToolchainStatus.detect(environment: [
+            "DEVELOPER_DIR": developerDirectory.path
+        ])
+
+        #expect(status.available)
+        #expect(status.blockers.isEmpty)
+    }
+
+    @Test func demucsAdapterPreservesInterleavedStereoLength() throws {
+        let input = PCMBlock.sineFixture(duration: 0.01, generationID: 7)
+        let channelMajor = HTDemucsSampleAdapter.channelMajor(from: input)
+        let interleaved = HTDemucsSampleAdapter.interleaved(
+            channelMajor: channelMajor,
+            channels: 2,
+            sourceFrames: input.frameCount,
+            targetFrames: input.frameCount
+        )
+
+        #expect(interleaved == input.samples)
+    }
+
+    @Test func demucsAdapterResamplesBackToTheInputFrameCount() {
+        let sourceFrames = 441
+        let targetFrames = 480
+        let left = (0..<sourceFrames).map { Float($0) / Float(sourceFrames) }
+        let right = left.map { -$0 }
+
+        let result = HTDemucsSampleAdapter.interleaved(
+            channelMajor: left + right,
+            channels: 2,
+            sourceFrames: sourceFrames,
+            targetFrames: targetFrames
+        )
+
+        #expect(result.count == targetFrames * 2)
+        #expect(result[0] == 0)
+        #expect(result[1] == 0)
+        #expect(result[result.count - 2] > 0.99)
+        #expect(result[result.count - 1] < -0.99)
+    }
 }
 
 private struct ContractSeparatorBackend: SeparatorBackend {
