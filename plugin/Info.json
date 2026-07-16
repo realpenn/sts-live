@@ -20,5 +20,8 @@
     "file-system",
     "show-osd",
     "show-alert"
+  ],
+  "allowedDomains": [
+    "127.0.0.1"
   ]
 }
