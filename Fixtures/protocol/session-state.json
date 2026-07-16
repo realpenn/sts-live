@@ -1,0 +1,6 @@
+{
+  "type": "session.state",
+  "state": "prebuffering",
+  "buffer_seconds": 6.5,
+  "degradation_reason": null
+}

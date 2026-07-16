@@ -11,7 +11,7 @@ struct ProtocolFixtureTests {
             filePath: "/tmp/episode.mkv",
             trackID: 2,
             mediaTime: 12.5,
-            targetLanguage: "zh-Hans",
+            targetLanguage: .simplifiedChinese,
             generationID: 7
         )))
     }
@@ -37,6 +37,93 @@ struct ProtocolFixtureTests {
             coverageEnd: 20.5,
             generationID: 7
         )))
+    }
+
+    @Test func decodesSessionStateFixture() throws {
+        let message = try decodeFixture("session-state.json", as: ServerMessage.self)
+
+        #expect(message == .sessionState(.init(
+            state: .prebuffering,
+            bufferSeconds: 6.5,
+            degradationReason: nil
+        )))
+    }
+
+    @Test func sessionStateEncodesAbsentDegradationAsExplicitNull() throws {
+        let data = try JSONEncoder.sts.encode(ServerMessage.sessionState(.init(
+            state: .prebuffering,
+            bufferSeconds: 6.5,
+            degradationReason: nil
+        )))
+        let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        #expect(object.keys.contains("degradation_reason"))
+        #expect(object["degradation_reason"] is NSNull)
+    }
+
+    @Test func decodesSessionErrorFixture() throws {
+        let message = try decodeFixture("session-error.json", as: ServerMessage.self)
+
+        #expect(message == .sessionError(.init(
+            code: .sessionInUse,
+            retryable: false,
+            userMessage: "Another IINA session is active."
+        )))
+    }
+
+    @Test func rejectsUnsupportedTargetLanguage() {
+        let data = Data("""
+            {
+              "type": "session.open",
+              "file_path": "/tmp/episode.mkv",
+              "track_id": 2,
+              "media_time": 12.5,
+              "target_language": "en-US",
+              "generation_id": 7
+            }
+            """.utf8)
+
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder.sts.decode(ClientMessage.self, from: data)
+        }
+    }
+
+    @Test func rejectsIntegersOutsideJavaScriptSafeRange() {
+        let data = Data("""
+            {
+              "type": "session.open",
+              "file_path": "/tmp/episode.mkv",
+              "track_id": 2,
+              "media_time": 12.5,
+              "target_language": "zh-Hans",
+              "generation_id": 9007199254740992
+            }
+            """.utf8)
+
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder.sts.decode(ClientMessage.self, from: data)
+        }
+    }
+
+    @Test func refusesToEncodeIntegersTypeScriptCannotRepresent() {
+        let unsafeGeneration = ClientMessage.transportSeek(.init(
+            mediaTime: 12.5,
+            generationID: 9_007_199_254_740_992
+        ))
+        let negativeTrack = ClientMessage.sessionOpen(.init(
+            filePath: "/tmp/episode.mkv",
+            trackID: -1,
+            mediaTime: 12.5,
+            targetLanguage: .simplifiedChinese,
+            generationID: 7
+        ))
+
+        #expect(throws: EncodingError.self) {
+            try JSONEncoder.sts.encode(unsafeGeneration)
+        }
+        #expect(throws: EncodingError.self) {
+            try JSONEncoder.sts.encode(negativeTrack)
+        }
     }
 
     @Test func rendezvousUsesStableSnakeCaseKeys() throws {

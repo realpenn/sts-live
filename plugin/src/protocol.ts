@@ -44,7 +44,34 @@ export type SessionReady = {
   generation_id: number;
 };
 
-export type ServerMessage = SessionReady;
+export type SessionPhase =
+  | "off"
+  | "connecting"
+  | "prebuffering"
+  | "synchronized"
+  | "user_paused"
+  | "relocating"
+  | "protection_paused"
+  | "original_fallback";
+
+export type SessionStateMessage = {
+  type: "session.state";
+  state: SessionPhase;
+  buffer_seconds: number;
+  degradation_reason: StableError | null;
+};
+
+export type SessionErrorMessage = {
+  type: "session.error";
+  code: StableError;
+  retryable: boolean;
+  user_message: string;
+};
+
+export type ServerMessage =
+  | SessionStateMessage
+  | SessionReady
+  | SessionErrorMessage;
 
 export type Rendezvous = {
   port: number;
@@ -61,7 +88,8 @@ export type StableError =
   | "model_gate_failed"
   | "authentication_failed"
   | "translation_unavailable"
-  | "cache_corrupt";
+  | "cache_corrupt"
+  | "session_in_use";
 
 export function decodeClientMessage(input: unknown): ClientMessage {
   const message = asRecord(input);
@@ -70,31 +98,31 @@ export function decodeClientMessage(input: unknown): ClientMessage {
   switch (type) {
     case "session.open":
       stringField(message, "file_path");
-      numberField(message, "track_id");
+      nonnegativeSafeIntegerField(message, "track_id");
       numberField(message, "media_time");
       if (stringField(message, "target_language") !== "zh-Hans") {
         throw new TypeError("target_language must be zh-Hans");
       }
-      numberField(message, "generation_id");
+      nonnegativeSafeIntegerField(message, "generation_id");
       return message as SessionOpen;
     case "transport.pause":
     case "transport.resume":
     case "transport.seek":
       numberField(message, "media_time");
-      numberField(message, "generation_id");
+      nonnegativeSafeIntegerField(message, "generation_id");
       return message as MediaAnchor;
     case "player.time":
       numberField(message, "time_pos");
-      numberField(message, "event_sequence");
-      numberField(message, "generation_id");
+      nonnegativeSafeIntegerField(message, "event_sequence");
+      nonnegativeSafeIntegerField(message, "generation_id");
       return message as PlayerTime;
     case "player.heartbeat":
       booleanField(message, "paused");
       numberField(message, "volume");
       booleanField(message, "muted");
       numberField(message, "speed");
-      numberField(message, "last_time_event_sequence");
-      numberField(message, "generation_id");
+      nonnegativeSafeIntegerField(message, "last_time_event_sequence");
+      nonnegativeSafeIntegerField(message, "generation_id");
       return message as PlayerHeartbeat;
     case "service.shutdown":
       return message as { type: "service.shutdown" };
@@ -107,14 +135,29 @@ export function decodeServerMessage(input: unknown): ServerMessage {
   const message = asRecord(input);
   const type = stringField(message, "type");
 
-  if (type !== "session.ready") {
-    throw new TypeError(`Unsupported server message type: ${type}`);
+  switch (type) {
+    case "session.state": {
+      sessionPhaseField(message, "state");
+      numberField(message, "buffer_seconds");
+      const reason = message.degradation_reason;
+      if (reason !== null && !isStableError(reason)) {
+        throw new TypeError("degradation_reason must be a stable error or null");
+      }
+      return message as SessionStateMessage;
+    }
+    case "session.ready":
+      numberField(message, "playable_start");
+      numberField(message, "coverage_end");
+      nonnegativeSafeIntegerField(message, "generation_id");
+      return message as SessionReady;
+    case "session.error":
+      stableErrorField(message, "code");
+      booleanField(message, "retryable");
+      stringField(message, "user_message");
+      return message as SessionErrorMessage;
+    default:
+      throw new TypeError(`Unsupported server message type: ${type}`);
   }
-
-  numberField(message, "playable_start");
-  numberField(message, "coverage_end");
-  numberField(message, "generation_id");
-  return message as SessionReady;
 }
 
 function asRecord(input: unknown): Record<string, unknown> {
@@ -140,10 +183,75 @@ function numberField(message: Record<string, unknown>, field: string): number {
   return value;
 }
 
+function nonnegativeSafeIntegerField(
+  message: Record<string, unknown>,
+  field: string,
+): number {
+  const value = message[field];
+  if (
+    typeof value !== "number"
+    || !Number.isSafeInteger(value)
+    || value < 0
+  ) {
+    throw new TypeError(`${field} must be a nonnegative safe integer`);
+  }
+  return value;
+}
+
 function booleanField(message: Record<string, unknown>, field: string): boolean {
   const value = message[field];
   if (typeof value !== "boolean") {
     throw new TypeError(`${field} must be a boolean`);
+  }
+  return value;
+}
+
+const sessionPhases = new Set<SessionPhase>([
+  "off",
+  "connecting",
+  "prebuffering",
+  "synchronized",
+  "user_paused",
+  "relocating",
+  "protection_paused",
+  "original_fallback",
+]);
+
+function sessionPhaseField(
+  message: Record<string, unknown>,
+  field: string,
+): SessionPhase {
+  const value = stringField(message, field);
+  if (!sessionPhases.has(value as SessionPhase)) {
+    throw new TypeError(`${field} must be a supported session phase`);
+  }
+  return value as SessionPhase;
+}
+
+const stableErrors = new Set<StableError>([
+  "unsupported_source",
+  "non_japanese_track",
+  "unsupported_speed",
+  "sidecar_unavailable",
+  "decode_failed",
+  "model_gate_failed",
+  "authentication_failed",
+  "translation_unavailable",
+  "cache_corrupt",
+  "session_in_use",
+]);
+
+function isStableError(value: unknown): value is StableError {
+  return typeof value === "string" && stableErrors.has(value as StableError);
+}
+
+function stableErrorField(
+  message: Record<string, unknown>,
+  field: string,
+): StableError {
+  const value = message[field];
+  if (!isStableError(value)) {
+    throw new TypeError(`${field} must be a stable error`);
   }
   return value;
 }

@@ -8,4 +8,5 @@ public enum StableError: String, Codable, Equatable, Sendable {
     case authenticationFailed = "authentication_failed"
     case translationUnavailable = "translation_unavailable"
     case cacheCorrupt = "cache_corrupt"
+    case sessionInUse = "session_in_use"
 }
