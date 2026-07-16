@@ -21,6 +21,101 @@
       }
     ]
   },
+  "router": {
+    "identifier": "yamnet-coreml-f32",
+    "architecture": "YAMNet 1",
+    "runtime": "Core ML ML Program",
+    "status": "ready",
+    "implementation": {
+      "source_url": "https://github.com/tensorflow/models/tree/7ce2267bc31776d591fb054cb232494ac513480a/research/audioset/yamnet",
+      "revision": "7ce2267bc31776d591fb054cb232494ac513480a",
+      "license": "Apache-2.0"
+    },
+    "conversion": {
+      "kind": "yamnet_coreml",
+      "weights": "yamnet.h5",
+      "output": "YAMNet.mlpackage",
+      "coremltools_version": "9.0",
+      "tensorflow_version": "2.21.0",
+      "precision": "float32",
+      "minimum_deployment_target": "macOS 15"
+    },
+    "route_projection": {
+      "kind": "yamnet_embedding_mlp_head",
+      "feature_transform": "identity",
+      "feature_count": 1024,
+      "hidden_units": 32,
+      "metadata": {
+        "path": "Sources/STSModels/Resources/YAMNetRouteHead.json",
+        "sha256": "985fb8b72f69d7a99edcef8a0362204dd2434d3f7615f0e72ff8b6dcc50320ec"
+      },
+      "weights": {
+        "path": "Sources/STSModels/Resources/YAMNetRouteHead.bin",
+        "sha256": "74dba932e5632190e8cce69ea1d33b3ef9e3ad99ee98e3e9bf4546a9d0ae9466"
+      },
+      "training_annotation_version": "2026-07-17-public-v8",
+      "training_fixture_index_sha256": "65a6d2bc3121d7e7b7b24ed4127991cd087e55ca66dcb5cb2875d726e4ac35f9",
+      "yamnet_weights_sha256": "13c3308955bbfaef262f175ac9c40e47b134573a93984f009220dd7cc12a1744"
+    },
+    "calibration": {
+      "kind": "linear_clamp_with_minimum_hangover",
+      "scale": 1.8836490894898001,
+      "singing_hangover_windows": 3,
+      "acceptable_scale_minimum": 1.8302061063110568,
+      "acceptable_scale_maximum": 1.9386526359522058,
+      "design_annotation_version": "2026-07-17-public-v8",
+      "design_projection_metadata_sha256": "985fb8b72f69d7a99edcef8a0362204dd2434d3f7615f0e72ff8b6dcc50320ec",
+      "design_metrics": {
+        "dialogue_recall": 0.9506925464338396,
+        "singing_recall": 0.9609115506573382,
+        "singing_sent_as_dialogue_ratio": 0.008829544417239618
+      }
+    },
+    "artifacts": [
+      {
+        "filename": "yamnet.h5",
+        "source_url": "https://storage.googleapis.com/audioset/yamnet.h5",
+        "version": "yamnet-2019",
+        "sha256": "13c3308955bbfaef262f175ac9c40e47b134573a93984f009220dd7cc12a1744",
+        "license": "Apache-2.0"
+      },
+      {
+        "filename": "yamnet.py",
+        "source_url": "https://raw.githubusercontent.com/tensorflow/models/7ce2267bc31776d591fb054cb232494ac513480a/research/audioset/yamnet/yamnet.py",
+        "version": "7ce2267bc31776d591fb054cb232494ac513480a",
+        "sha256": "7ef3df32b7ecb782490b5a04d7581a23cfcf701dbf476bc4d03deefe22cdb040",
+        "license": "Apache-2.0"
+      },
+      {
+        "filename": "params.py",
+        "source_url": "https://raw.githubusercontent.com/tensorflow/models/7ce2267bc31776d591fb054cb232494ac513480a/research/audioset/yamnet/params.py",
+        "version": "7ce2267bc31776d591fb054cb232494ac513480a",
+        "sha256": "925bb1e62461016031f98aea09aeac28975dd516f5747513767de5d1b06b6145",
+        "license": "Apache-2.0"
+      },
+      {
+        "filename": "features.py",
+        "source_url": "https://raw.githubusercontent.com/tensorflow/models/7ce2267bc31776d591fb054cb232494ac513480a/research/audioset/yamnet/features.py",
+        "version": "7ce2267bc31776d591fb054cb232494ac513480a",
+        "sha256": "e6cd53f81d072c7c43be4c7fff2b9dd0c5ccc7d64f2fbcfc85b44013d6d2ed5e",
+        "license": "Apache-2.0"
+      },
+      {
+        "filename": "yamnet_class_map.csv",
+        "source_url": "https://raw.githubusercontent.com/tensorflow/models/7ce2267bc31776d591fb054cb232494ac513480a/research/audioset/yamnet/yamnet_class_map.csv",
+        "version": "7ce2267bc31776d591fb054cb232494ac513480a",
+        "sha256": "cdf24d193e196d9e95912a2667051ae203e92a2ba09449218ccb40ef787c6df2",
+        "license": "Apache-2.0"
+      },
+      {
+        "filename": "LICENSE",
+        "source_url": "https://raw.githubusercontent.com/tensorflow/models/7ce2267bc31776d591fb054cb232494ac513480a/LICENSE",
+        "version": "7ce2267bc31776d591fb054cb232494ac513480a",
+        "sha256": "5b17814bf0de8cf65069bc6d7cc38cff19fcaa864d243423ad3ef3db01b52385",
+        "license": "Apache-2.0"
+      }
+    ]
+  },
   "candidates": [
     {
       "identifier": "htdemucs-mlx-f32",

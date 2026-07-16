@@ -4,8 +4,12 @@ version = "0.1.0"
 description = "Reproducible reference tooling for STS Live model qualification"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "coremltools==9.0",
+    "h5py==3.14.0",
     "numpy==2.4.2",
     "onnxruntime==1.27.0",
+    "tensorflow==2.21.0",
+    "tf-keras==2.21.0",
 ]
 
 [project.scripts]
