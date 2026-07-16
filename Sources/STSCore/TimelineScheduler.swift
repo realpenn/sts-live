@@ -1,0 +1,92 @@
+public struct SpeechSegment: Equatable, Sendable {
+    public let start: Double
+    public let end: Double
+    public let generationID: UInt64
+
+    public var duration: Double { end - start }
+
+    public init(start: Double, end: Double, generationID: UInt64) {
+        self.start = start
+        self.end = end
+        self.generationID = generationID
+    }
+}
+
+public struct TranslatedAudio: Equatable, Sendable {
+    public let duration: Double
+    public let generationID: UInt64
+
+    public init(duration: Double, generationID: UInt64) {
+        self.duration = duration
+        self.generationID = generationID
+    }
+}
+
+public struct ScheduledAudio: Equatable, Sendable {
+    public let start: Double
+    public let end: Double
+    public let rate: Double
+    public let generationID: UInt64
+
+    public init(start: Double, end: Double, rate: Double, generationID: UInt64) {
+        self.start = start
+        self.end = end
+        self.rate = rate
+        self.generationID = generationID
+    }
+}
+
+public struct TimelineScheduler: Sendable {
+    public private(set) var currentGenerationID: UInt64
+    private var pendingSegments: [SpeechSegment] = []
+
+    public var pendingSegmentCount: Int { pendingSegments.count }
+
+    public init(initialGenerationID: UInt64) {
+        currentGenerationID = initialGenerationID
+    }
+
+    @discardableResult
+    public mutating func enqueue(_ segment: SpeechSegment) -> Bool {
+        guard
+            segment.generationID == currentGenerationID,
+            segment.start.isFinite,
+            segment.end.isFinite,
+            segment.duration > 0
+        else {
+            return false
+        }
+
+        pendingSegments.append(segment)
+        return true
+    }
+
+    public mutating func schedule(_ translated: TranslatedAudio) -> ScheduledAudio? {
+        guard
+            translated.generationID == currentGenerationID,
+            translated.duration.isFinite,
+            translated.duration > 0,
+            let segment = pendingSegments.first
+        else {
+            return nil
+        }
+
+        pendingSegments.removeFirst()
+        let unclampedRate = translated.duration / segment.duration
+        let rate = min(1.15, max(0.85, unclampedRate))
+        let renderedDuration = translated.duration / rate
+
+        return ScheduledAudio(
+            start: segment.start,
+            end: segment.start + renderedDuration,
+            rate: rate,
+            generationID: currentGenerationID
+        )
+    }
+
+    public mutating func advanceGeneration(to generationID: UInt64) {
+        guard generationID > currentGenerationID else { return }
+        currentGenerationID = generationID
+        pendingSegments.removeAll(keepingCapacity: true)
+    }
+}
