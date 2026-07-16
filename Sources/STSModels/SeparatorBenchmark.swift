@@ -680,7 +680,7 @@ public enum BenchmarkCommandError: Error, CustomStringConvertible {
     public var description: String {
         switch self {
         case .usage:
-            return "usage: sts-model-bench --fixtures <manifest> --models <directory> --json <report>"
+            return "usage: sts-model-bench [--router] --fixtures <manifest> [--models <directory>] [--reference <json>] --json <report>"
         }
     }
 }

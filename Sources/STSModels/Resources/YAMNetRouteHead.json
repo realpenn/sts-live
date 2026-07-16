@@ -1,0 +1,178 @@
+{
+  "calibration": {
+    "acceptable_scale_maximum": 1.9386526359522058,
+    "acceptable_scale_minimum": 1.8302061063110568,
+    "kind": "linear_clamp_with_minimum_hangover",
+    "metrics": {
+      "accepted": true,
+      "dialogue_recall": 0.9506925464338396,
+      "singing_recall": 0.9609115506573382,
+      "singing_sent_as_dialogue_ratio": 0.008829544417239618
+    },
+    "scale": 1.8836490894898001,
+    "singing_hangover_windows": 3
+  },
+  "feature_count": 1024,
+  "feature_transform": "identity",
+  "hidden_units": 32,
+  "kind": "yamnet_embedding_mlp_head",
+  "schema_version": 1,
+  "training": {
+    "balanced_accuracy": 0.9545022981911211,
+    "examples": 61584,
+    "group_multipliers": {
+      "mir1k-1.0": 1.0,
+      "ravdess-1.0": 1.0
+    },
+    "negative_examples": 34251,
+    "positive_examples": 27333,
+    "weighting": "class_balanced_with_source_group_multipliers"
+  },
+  "training_annotation_version": "2026-07-17-public-v8",
+  "training_cases": [
+    {
+      "duration_seconds": 8,
+      "first_row": 0,
+      "id": "quiet-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "sts-live-separator-fixture",
+      "windows": 17
+    },
+    {
+      "duration_seconds": 8,
+      "first_row": 17,
+      "id": "dialogue-over-score",
+      "route_kind": "dialogue",
+      "training_group": "sts-live-separator-fixture",
+      "windows": 17
+    },
+    {
+      "duration_seconds": 8,
+      "first_row": 34,
+      "id": "dialogue-over-effects",
+      "route_kind": "dialogue",
+      "training_group": "sts-live-separator-fixture",
+      "windows": 17
+    },
+    {
+      "duration_seconds": 8,
+      "first_row": 51,
+      "id": "overlapping-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "sts-live-separator-fixture",
+      "windows": 17
+    },
+    {
+      "duration_seconds": 8,
+      "first_row": 68,
+      "id": "reverberant-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "sts-live-separator-fixture",
+      "windows": 17
+    },
+    {
+      "duration_seconds": 8,
+      "first_row": 85,
+      "id": "dialogue-over-dense-score",
+      "route_kind": "dialogue",
+      "training_group": "sts-live-separator-fixture",
+      "windows": 17
+    },
+    {
+      "duration_seconds": 10652.5155,
+      "first_row": 102,
+      "id": "librispeech-calibration-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "librispeech-dev-clean",
+      "windows": 22193
+    },
+    {
+      "duration_seconds": 1957.815063,
+      "first_row": 22295,
+      "id": "librispeech-retired-v6-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "librispeech-dev-clean",
+      "windows": 4079
+    },
+    {
+      "duration_seconds": 1927.125188,
+      "first_row": 26374,
+      "id": "librispeech-retired-v7-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "librispeech-dev-clean",
+      "windows": 4015
+    },
+    {
+      "duration_seconds": 1869.775188,
+      "first_row": 30389,
+      "id": "vocalset-calibration-singing",
+      "route_kind": "singing",
+      "training_group": "vocalset-1.0",
+      "windows": 3896
+    },
+    {
+      "duration_seconds": 1050.201,
+      "first_row": 34285,
+      "id": "vocalset-retired-v2-singing",
+      "route_kind": "singing",
+      "training_group": "vocalset-1.0",
+      "windows": 2188
+    },
+    {
+      "duration_seconds": 1248.8705,
+      "first_row": 36473,
+      "id": "ravdess-retired-v3-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "ravdess-1.0",
+      "windows": 2602
+    },
+    {
+      "duration_seconds": 600.152875,
+      "first_row": 39075,
+      "id": "ravdess-retired-v3-singing",
+      "route_kind": "singing",
+      "training_group": "ravdess-1.0",
+      "windows": 1251
+    },
+    {
+      "duration_seconds": 604.64375,
+      "first_row": 40326,
+      "id": "ravdess-retired-v4-dialogue",
+      "route_kind": "dialogue",
+      "training_group": "ravdess-1.0",
+      "windows": 1260
+    },
+    {
+      "duration_seconds": 2057.084625,
+      "first_row": 41586,
+      "id": "ravdess-retired-v5-singing",
+      "route_kind": "singing",
+      "training_group": "ravdess-1.0",
+      "windows": 4286
+    },
+    {
+      "duration_seconds": 4595.359063,
+      "first_row": 45872,
+      "id": "mir1k-retired-v6-singing",
+      "route_kind": "singing",
+      "training_group": "mir1k-1.0",
+      "windows": 9574
+    },
+    {
+      "duration_seconds": 2946.21,
+      "first_row": 55446,
+      "id": "mir1k-retired-v7-singing",
+      "route_kind": "singing",
+      "training_group": "mir1k-1.0",
+      "windows": 6138
+    }
+  ],
+  "training_fixture_index_sha256": "65a6d2bc3121d7e7b7b24ed4127991cd087e55ca66dcb5cb2875d726e4ac35f9",
+  "weights_resource": {
+    "filename": "YAMNetRouteHead.bin",
+    "float_count": 34881,
+    "format": "little_endian_float32",
+    "sha256": "74dba932e5632190e8cce69ea1d33b3ef9e3ad99ee98e3e9bf4546a9d0ae9466"
+  },
+  "yamnet_weights_sha256": "13c3308955bbfaef262f175ac9c40e47b134573a93984f009220dd7cc12a1744"
+}

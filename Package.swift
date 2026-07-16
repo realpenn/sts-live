@@ -64,7 +64,8 @@ let package = Package(
                 "ONNXRuntimeBridge",
                 .product(name: "DemucsMLX", package: "demucs-mlx-swift"),
             ],
-            exclude: ["ONNXRuntimeBridge"]
+            exclude: ["ONNXRuntimeBridge"],
+            resources: [.process("Resources")]
         ),
         .target(name: "STSSecurity"),
         .target(

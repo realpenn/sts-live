@@ -22,7 +22,7 @@
 - 每次文件载入、跳转、章节切换和音轨切换必须递增 `generation_id`；旧代次结果不得进入播放队列或缓存。
 - 漂移小于 80 ms 不处理，80—250 ms 平滑校正，连续两次超过 250 ms或单次超过 500 ms重新定位。
 - Silero VAD v6 输入为 16 kHz 单声道、每帧 512 采样；连续 3 帧 `p >= 0.60` 开始、连续 8 帧 `p <= 0.35` 结束，前后补 120 ms并合并不超过 180 ms的间隔。
-- YAMNet 使用 0.96 秒窗、0.48 秒步长；演唱判定为连续两步 `p >= 0.45` 或单步 `p >= 0.55`，对白判定为 VAD 有效、`Speech >= 0.50` 且 `Singing/Humming < 0.35`。
+- YAMNet 使用 0.96 秒窗、0.48 秒步长，并以冻结、校验摘要的嵌入投影头生成路由证据；演唱判定为连续两步 `p >= 0.45` 或单步 `p >= 0.55`，对白判定为 VAD 有效、`SpeechEvidence >= 0.50` 且 `SingingEvidence/HummingEvidence < 0.35`。
 - 声源分离后端必须先通过固定样片质量门槛，且实时系数不高于 0.5；内容路由整体实时系数不高于 0.10。
 - Gemini 输入固定为 16 kHz 单声道 PCM S16LE、100 ms块；输出固定为 24 kHz 单声道 PCM S16LE；模型为 `gemini-3.5-live-translate-preview`。
 - 中文起始目标误差不超过 500 ms；时间伸缩只允许 `0.85×—1.15×`，不得截断有效中文词句。
@@ -924,9 +924,14 @@ git commit -m "feat: add Silero VAD routing boundaries"
 **Files:**
 - Create: `Sources/STSModels/YAMNetClassifier.swift`
 - Create: `Sources/STSModels/ContentRouter.swift`
+- Create: `Sources/STSModels/YAMNetRouteProjection.swift`
 - Create: `Tests/STSModelsTests/YAMNetParityTests.swift`
 - Create: `Tests/STSModelsTests/ContentRouterTests.swift`
+- Create: `Tests/STSModelsTests/YAMNetRouteProjectionTests.swift`
+- Create: `docs/benchmarks/router-qualification.md`
 - Modify: `tools/model-lab/src/model_lab/reference.py`
+- Create: `tools/model-lab/src/model_lab/router_fixtures.py`
+- Create: `tools/model-lab/src/model_lab/router_projection.py`
 - Modify: `Models/manifest.json`
 
 **Interfaces:**
@@ -965,7 +970,7 @@ if vadActive && current.speech >= 0.50 &&
 return .uncertain
 ```
 
-模型输入固定为 15,360 个 Float32 样本，步长 7,680；只向路由器暴露 AudioSet `Speech`、`Singing`、`Humming` 和 `Music` 概率。
+模型输入固定为15,360个Float32样本，步长7,680。Core ML模型同时输出521类AudioSet分数和1,024维嵌入；路由器只接收由固定1,024→32→1投影头生成的 `SpeechEvidence`、`SingingEvidence`、`HummingEvidence` 以及AudioSet `Music` 分数。投影只能使用主体隔离的设计集训练；失败资格分区立即退役并移入后续设计集，最终资格集首次触碰后不得再调整模型、投影、校准或阈值。
 
 - [ ] **Step 4: 运行 parity、标注集和性能门禁**
 
