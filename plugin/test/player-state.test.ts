@@ -179,10 +179,11 @@ describe("player telemetry", () => {
     ]);
   });
 
-  it("advances generation on file, audio-track, and chapter boundaries", () => {
+  it("advances generation on file, audio-track, chapter, and seek boundaries", () => {
     const events = new FakeEvents();
     const timer = new FakeTimer();
     const onGenerationChange = vi.fn();
+    const send = vi.fn();
     const bridge = new PlayerStateBridge({
       events,
       timer,
@@ -194,7 +195,7 @@ describe("player telemetry", () => {
         speed: () => 1,
       },
       generation: 10,
-      send: vi.fn(),
+      send,
       onGenerationChange,
     });
 
@@ -202,13 +203,20 @@ describe("player telemetry", () => {
     events.emit("iina.file-loaded");
     events.emit("mpv.aid.changed");
     events.emit("mpv.chapter.changed");
+    events.emit("mpv.seek");
 
     expect(onGenerationChange.mock.calls).toEqual([
       [11, "file"],
       [12, "audio-track"],
       [13, "chapter"],
+      [14, "seek"],
     ]);
-    expect(bridge.currentGeneration).toBe(13);
+    expect(bridge.currentGeneration).toBe(14);
+    expect(send).toHaveBeenLastCalledWith({
+      type: "transport.seek",
+      media_time: 0,
+      generation_id: 14,
+    });
   });
 
   it("unsubscribes and stops heartbeats", () => {

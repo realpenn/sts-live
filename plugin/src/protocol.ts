@@ -91,6 +91,25 @@ export type StableError =
   | "cache_corrupt"
   | "session_in_use";
 
+export function decodeRendezvous(input: unknown): Rendezvous {
+  const value = asRecord(input);
+  const port = positiveSafeIntegerField(value, "port");
+  if (port > 65_535) throw new TypeError("port must fit UInt16");
+  const processID = positiveSafeIntegerField(value, "process_id");
+  if (processID > 2_147_483_647) {
+    throw new TypeError("process_id must fit Int32");
+  }
+  const sessionToken = stringField(value, "session_token");
+  if (
+    sessionToken.length === 0
+    || sessionToken.length > 1024
+    || /[\u0000-\u0020\u007f]/.test(sessionToken)
+  ) {
+    throw new TypeError("session_token must be a nonempty header-safe token");
+  }
+  return { port, process_id: processID, session_token: sessionToken };
+}
+
 export function decodeClientMessage(input: unknown): ClientMessage {
   const message = asRecord(input);
   const type = stringField(message, "type");
@@ -195,6 +214,15 @@ function nonnegativeSafeIntegerField(
   ) {
     throw new TypeError(`${field} must be a nonnegative safe integer`);
   }
+  return value;
+}
+
+function positiveSafeIntegerField(
+  message: Record<string, unknown>,
+  field: string,
+): number {
+  const value = nonnegativeSafeIntegerField(message, field);
+  if (value === 0) throw new TypeError(`${field} must be positive`);
   return value;
 }
 

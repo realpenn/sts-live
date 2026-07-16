@@ -62,7 +62,7 @@ export interface RepeatingTimer {
   clearInterval(id: string): void;
 }
 
-export type GenerationBoundary = "file" | "audio-track" | "chapter";
+export type GenerationBoundary = "file" | "audio-track" | "chapter" | "seek";
 
 export type PlayerStateBridgeOptions = {
   events: EventSource;
@@ -215,7 +215,7 @@ export class PlayerStateBridge {
     this.subscribe("mpv.aid.changed", () => this.advanceGeneration("audio-track"));
     this.subscribe("mpv.chapter.changed", () => this.advanceGeneration("chapter"));
     this.subscribe("mpv.pause.changed", () => this.sendPauseAnchor());
-    this.subscribe("mpv.seek", () => this.sendSeekAnchor());
+    this.subscribe("mpv.seek", () => this.handleSeekBoundary());
     for (const event of ["mpv.speed.changed", "mpv.volume.changed", "mpv.mute.changed"]) {
       this.subscribe(event, () => this.options.onPlayerStateChange?.());
     }
@@ -272,7 +272,8 @@ export class PlayerStateBridge {
     this.options.onPlayerStateChange?.();
   }
 
-  private sendSeekAnchor(): void {
+  private handleSeekBoundary(): void {
+    this.advanceGeneration("seek");
     const mediaTime = this.options.snapshot.mediaTime();
     if (!Number.isFinite(mediaTime)) return;
     this.options.send({
