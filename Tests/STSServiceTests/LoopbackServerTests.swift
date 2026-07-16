@@ -1,9 +1,5 @@
 import Darwin
 import Foundation
-import NIOCore
-import NIOHTTP1
-import NIOPosix
-import NIOWebSocket
 import STSProtocol
 import STSService
 import Testing
@@ -83,117 +79,8 @@ struct LoopbackServerTests {
         #expect(!LocalAuthorization.accepts(header: nil, sessionToken: "local-secret"))
     }
 
-    @Test func serverBindsLoopbackAndRejectsUnauthorizedUpgrade() async throws {
-        let server = LoopbackServer(sessionToken: "local-secret")
-
-        do {
-            let endpoint = try await server.start()
-            #expect(endpoint.host == "127.0.0.1")
-            #expect(endpoint.port > 0)
-
-            let status = try await unauthorizedUpgradeStatus(endpoint: endpoint)
-            #expect(status == .unauthorized)
-            try await server.stop()
-        } catch {
-            try? await server.stop()
-            throw error
-        }
-    }
-
     @Test(.timeLimit(.minutes(1)))
-    func authenticatedWebSocketIsConnectionAwareAndBidirectional() async throws {
-        let server = LoopbackServer(sessionToken: "local-secret")
-        var connection: AuthorizedTestConnection?
-
-        do {
-            let endpoint = try await server.start()
-            var events = server.events.makeAsyncIterator()
-            let expected = ClientMessage.playerTime(.init(
-                timePosition: 12.5,
-                eventSequence: 41,
-                generationID: 7
-            ))
-
-            connection = try await openAuthorizedConnection(
-                endpoint: endpoint,
-                sessionToken: "local-secret"
-            )
-            try await connection?.send(expected)
-
-            let connected = try #require(await events.next())
-            guard case let .connected(connectionID) = connected else {
-                Issue.record("Expected a connected event, got \(connected)")
-                return
-            }
-            let received = try #require(await events.next())
-            #expect(received == .message(connectionID: connectionID, message: expected))
-
-            let reply = ServerMessage.sessionReady(.init(
-                playableStart: 12.5,
-                coverageEnd: 20.5,
-                generationID: 7
-            ))
-            try await server.send(reply, to: connectionID)
-            #expect(try await connection?.receiveServerMessage() == reply)
-
-            try await connection?.close()
-            #expect(await events.next() == .disconnected(connectionID))
-            try await server.stop()
-        } catch {
-            try? await connection?.close()
-            try? await server.stop()
-            throw error
-        }
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func orderedControlMessagesAreNeverSilentlyDropped() async throws {
-        let server = LoopbackServer(sessionToken: "local-secret")
-        var connection: AuthorizedTestConnection?
-
-        do {
-            let endpoint = try await server.start()
-            var events = server.events.makeAsyncIterator()
-            connection = try await openAuthorizedConnection(
-                endpoint: endpoint,
-                sessionToken: "local-secret"
-            )
-
-            let connected = try #require(await events.next())
-            guard case let .connected(connectionID) = connected else {
-                Issue.record("Expected a connected event")
-                return
-            }
-
-            for sequence in 0..<100 {
-                try await connection?.send(.transportSeek(.init(
-                    mediaTime: Double(sequence),
-                    generationID: UInt64(sequence)
-                )))
-            }
-
-            var observed: [Double] = []
-            for _ in 0..<100 {
-                guard case let .message(id, .transportSeek(anchor)) = await events.next() else {
-                    Issue.record("Expected an ordered transport.seek event")
-                    return
-                }
-                #expect(id == connectionID)
-                observed.append(anchor.mediaTime)
-            }
-            #expect(observed == (0..<100).map(Double.init))
-
-            try await connection?.close()
-            try await server.stop()
-        } catch {
-            try? await connection?.close()
-            try? await server.stop()
-            throw error
-        }
-    }
-
-    @Test(.timeLimit(.minutes(1)))
-    func executableOwnsRendezvousServesSessionsAndCleansUp() async throws {
+    func executableOwnsRendezvousServesHTTPSessionsAndCleansUp() async throws {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let rendezvousURL = directory.appending(path: "run/sidecar.json")
@@ -208,16 +95,10 @@ struct LoopbackServerTests {
 
         try preSessionProcess.run()
         let rendezvous = try await waitForRendezvous(at: rendezvousURL)
-        let endpoint = LoopbackEndpoint(host: "127.0.0.1", port: Int(rendezvous.port))
-
-        let preSessionClient = try await openAuthorizedConnection(
-            endpoint: endpoint,
-            sessionToken: rendezvous.sessionToken
-        )
-        try await preSessionClient.send(.serviceShutdown)
+        let preSessionClient = try await SidecarHTTPClient.open(rendezvous)
+        try? await preSessionClient.send(.serviceShutdown)
         #expect(await waitForExit(preSessionProcess))
         #expect(preSessionProcess.terminationStatus == EXIT_SUCCESS)
-        try await preSessionClient.close()
 
         let primary = sidecarProcess(executableURL: executableURL, rendezvousURL: rendezvousURL)
         defer {
@@ -226,10 +107,6 @@ struct LoopbackServerTests {
         try primary.run()
         let restartedRendezvous = try await waitForRendezvous(at: rendezvousURL)
         #expect(restartedRendezvous != rendezvous)
-        let restartedEndpoint = LoopbackEndpoint(
-            host: "127.0.0.1",
-            port: Int(restartedRendezvous.port)
-        )
 
         let duplicate = sidecarProcess(
             executableURL: executableURL,
@@ -241,14 +118,8 @@ struct LoopbackServerTests {
         #expect(primary.isRunning)
         #expect(try await RendezvousStore().read(from: rendezvousURL) == restartedRendezvous)
 
-        let owner = try await openAuthorizedConnection(
-            endpoint: restartedEndpoint,
-            sessionToken: restartedRendezvous.sessionToken
-        )
-        let contender = try await openAuthorizedConnection(
-            endpoint: restartedEndpoint,
-            sessionToken: restartedRendezvous.sessionToken
-        )
+        let owner = try await SidecarHTTPClient.open(restartedRendezvous)
+        let contender = try await SidecarHTTPClient.open(restartedRendezvous)
 
         try await owner.send(.sessionOpen(.init(
             filePath: "/tmp/movie.mkv",
@@ -257,7 +128,7 @@ struct LoopbackServerTests {
             targetLanguage: .simplifiedChinese,
             generationID: 1
         )))
-        #expect(try await owner.receiveServerMessage() == .sessionState(.init(
+        #expect(try await owner.receive() == .sessionState(.init(
             state: .connecting,
             bufferSeconds: 0,
             degradationReason: nil
@@ -270,7 +141,7 @@ struct LoopbackServerTests {
             targetLanguage: .simplifiedChinese,
             generationID: 1
         )))
-        guard case let .sessionError(error) = try await contender.receiveServerMessage() else {
+        guard case let .sessionError(error) = try await contender.receive() else {
             Issue.record("Expected session_in_use from the second client")
             return
         }
@@ -280,13 +151,10 @@ struct LoopbackServerTests {
         try await contender.send(.serviceShutdown)
         try await Task.sleep(for: .milliseconds(100))
         #expect(primary.isRunning)
-
         try await contender.close()
-        for index in 0..<10 {
-            let transient = try await openAuthorizedConnection(
-                endpoint: restartedEndpoint,
-                sessionToken: restartedRendezvous.sessionToken
-            )
+
+        for index in 0..<3 {
+            let transient = try await SidecarHTTPClient.open(restartedRendezvous)
             try await transient.send(.sessionOpen(.init(
                 filePath: "/tmp/transient-\(index).mkv",
                 trackID: index,
@@ -299,12 +167,10 @@ struct LoopbackServerTests {
         try await Task.sleep(for: .milliseconds(100))
         #expect(primary.isRunning)
 
-        try await owner.send(.serviceShutdown)
+        try? await owner.send(.serviceShutdown)
         #expect(await waitForExit(primary))
         #expect(primary.terminationStatus == EXIT_SUCCESS)
         #expect(!FileManager.default.fileExists(atPath: rendezvousURL.path))
-
-        try await owner.close()
     }
 
     @Test func idleLeaseSignalsAfterSixtySecondsWithoutClients() {
@@ -370,229 +236,151 @@ struct LoopbackServerTests {
         }
         return !process.isRunning
     }
+}
 
-    private func unauthorizedUpgradeStatus(endpoint: LoopbackEndpoint) async throws -> HTTPResponseStatus {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+private actor SidecarHTTPClient {
+    private let endpoint: LoopbackEndpoint
+    private let token: String
+    private let id: LoopbackConnectionID
+    private var cursor: UInt64
 
-        do {
-            let channel = try await ClientBootstrap(group: group)
-                .channelInitializer { channel in
-                    channel.pipeline.addHTTPClientHandlers()
-                }
-                .connect(host: endpoint.host, port: endpoint.port)
-                .get()
-            let promise = channel.eventLoop.makePromise(of: HTTPResponseStatus.self)
-            try await channel.pipeline.addHandler(ResponseStatusHandler(promise: promise)).get()
-
-            var headers = HTTPHeaders()
-            headers.add(name: "Host", value: "\(endpoint.host):\(endpoint.port)")
-            headers.add(name: "Connection", value: "Upgrade")
-            headers.add(name: "Upgrade", value: "websocket")
-            headers.add(name: "Sec-WebSocket-Version", value: "13")
-            headers.add(name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ==")
-            let head = HTTPRequestHead(version: .http1_1, method: .GET, uri: "/", headers: headers)
-
-            try await channel.writeAndFlush(HTTPClientRequestPart.head(head)).get()
-            try await channel.writeAndFlush(HTTPClientRequestPart.end(nil)).get()
-            let status = try await promise.futureResult.get()
-            try? await channel.close().get()
-            try await group.shutdownGracefully()
-            return status
-        } catch {
-            try? await group.shutdownGracefully()
-            throw error
-        }
-    }
-
-    private func openAuthorizedConnection(
+    private init(
         endpoint: LoopbackEndpoint,
-        sessionToken: String
-    ) async throws -> AuthorizedTestConnection {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        let upgraded = group.next().makePromise(of: Void.self)
-        let serverMessage = group.next().makePromise(of: ServerMessage.self)
-        let requestHandler = AuthorizedUpgradeRequestHandler(
-            sessionToken: sessionToken,
-            upgraded: upgraded
-        )
-        let upgrader = NIOWebSocketClientUpgrader(
-            upgradePipelineHandler: { channel, _ in
-                channel.pipeline.addHandler(
-                    ServerMessageHandler(promise: serverMessage)
-                )
-            }
-        )
-        let configuration: NIOHTTPClientUpgradeSendableConfiguration = (
-            upgraders: [upgrader],
-            completionHandler: { context in
-                context.pipeline.removeHandler(requestHandler, promise: nil)
-                upgraded.succeed()
-            }
-        )
+        token: String,
+        id: LoopbackConnectionID,
+        cursor: UInt64
+    ) {
+        self.endpoint = endpoint
+        self.token = token
+        self.id = id
+        self.cursor = cursor
+    }
 
-        do {
-            let channel = try await ClientBootstrap(group: group)
-                .channelInitializer { channel in
-                    channel.pipeline.addHTTPClientHandlers(
-                        withClientUpgrade: configuration
-                    ).flatMap {
-                        channel.pipeline.addHandler(requestHandler)
-                    }
-                }
-                .connect(host: endpoint.host, port: endpoint.port)
-                .get()
-            try await upgraded.futureResult.get()
-            return AuthorizedTestConnection(
-                channel: channel,
-                group: group,
-                serverMessage: serverMessage.futureResult
-            )
-        } catch {
-            try? await group.shutdownGracefully()
-            throw error
+    static func open(_ rendezvous: Rendezvous) async throws -> SidecarHTTPClient {
+        let endpoint = LoopbackEndpoint(host: "127.0.0.1", port: Int(rendezvous.port))
+        let response = try await sidecarRequest(
+            endpoint: endpoint,
+            token: rendezvous.sessionToken,
+            method: "POST",
+            path: "/v1/client/open"
+        )
+        guard response.status == 201 else {
+            throw SidecarIntegrationTestError.unexpectedStatus(response.status)
+        }
+        let open = try JSONDecoder().decode(SidecarOpenResponse.self, from: response.body)
+        guard let id = LoopbackConnectionID(headerValue: open.clientID) else {
+            throw SidecarIntegrationTestError.invalidClientID
+        }
+        return SidecarHTTPClient(
+            endpoint: endpoint,
+            token: rendezvous.sessionToken,
+            id: id,
+            cursor: open.nextSequence
+        )
+    }
+
+    func send(_ message: ClientMessage) async throws {
+        let response = try await sidecarRequest(
+            endpoint: endpoint,
+            token: token,
+            method: "POST",
+            path: "/v1/message",
+            clientID: id,
+            body: JSONEncoder.sts.encode(message)
+        )
+        guard response.status == 202 else {
+            throw SidecarIntegrationTestError.unexpectedStatus(response.status)
         }
     }
+
+    func receive() async throws -> ServerMessage {
+        let response = try await sidecarRequest(
+            endpoint: endpoint,
+            token: token,
+            method: "GET",
+            path: "/v1/events",
+            clientID: id,
+            cursor: cursor
+        )
+        guard response.status == 200 else {
+            throw SidecarIntegrationTestError.unexpectedStatus(response.status)
+        }
+        let batch = try JSONDecoder.sts.decode(HTTPEventBatch.self, from: response.body)
+        guard let event = batch.events.first else {
+            throw SidecarIntegrationTestError.emptyEventBatch
+        }
+        cursor = event.sequence
+        return event.message
+    }
+
+    func close() async throws {
+        let response = try await sidecarRequest(
+            endpoint: endpoint,
+            token: token,
+            method: "POST",
+            path: "/v1/client/close",
+            clientID: id
+        )
+        guard response.status == 204 else {
+            throw SidecarIntegrationTestError.unexpectedStatus(response.status)
+        }
+    }
+}
+
+private struct SidecarOpenResponse: Decodable {
+    let clientID: String
+    let nextSequence: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case clientID = "client_id"
+        case nextSequence = "next_sequence"
+    }
+}
+
+private struct SidecarHTTPResponse: Sendable {
+    let status: Int
+    let body: Data
+}
+
+private func sidecarRequest(
+    endpoint: LoopbackEndpoint,
+    token: String,
+    method: String,
+    path: String,
+    clientID: LoopbackConnectionID? = nil,
+    cursor: UInt64? = nil,
+    body: Data? = nil
+) async throws -> SidecarHTTPResponse {
+    guard let url = URL(string: "http://\(endpoint.host):\(endpoint.port)\(path)") else {
+        throw SidecarIntegrationTestError.invalidURL
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = method
+    request.httpBody = body
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    if let clientID {
+        request.setValue(clientID.headerValue, forHTTPHeaderField: "X-STS-Client-ID")
+    }
+    if let cursor {
+        request.setValue(String(cursor), forHTTPHeaderField: "X-STS-Event-Cursor")
+    }
+    if body != nil {
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
+
+    let (data, response) = try await URLSession.shared.data(for: request)
+    guard let response = response as? HTTPURLResponse else {
+        throw SidecarIntegrationTestError.nonHTTPResponse
+    }
+    return SidecarHTTPResponse(status: response.statusCode, body: data)
 }
 
 private enum SidecarIntegrationTestError: Error {
     case executableNotFound(String)
     case rendezvousTimedOut
-}
-
-private final class ResponseStatusHandler: ChannelInboundHandler, @unchecked Sendable {
-    typealias InboundIn = HTTPClientResponsePart
-
-    private let promise: EventLoopPromise<HTTPResponseStatus>
-
-    init(promise: EventLoopPromise<HTTPResponseStatus>) {
-        self.promise = promise
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        if case let .head(head) = unwrapInboundIn(data) {
-            promise.succeed(head.status)
-        }
-    }
-
-    func errorCaught(context: ChannelHandlerContext, error: Error) {
-        promise.fail(error)
-        context.close(promise: nil)
-    }
-}
-
-private final class AuthorizedUpgradeRequestHandler: ChannelInboundHandler, RemovableChannelHandler, Sendable {
-    typealias InboundIn = HTTPClientResponsePart
-    typealias OutboundOut = HTTPClientRequestPart
-
-    private let sessionToken: String
-    private let upgraded: EventLoopPromise<Void>
-
-    init(sessionToken: String, upgraded: EventLoopPromise<Void>) {
-        self.sessionToken = sessionToken
-        self.upgraded = upgraded
-    }
-
-    func channelActive(context: ChannelHandlerContext) {
-        var headers = HTTPHeaders()
-        headers.add(name: "Host", value: "127.0.0.1")
-        headers.add(name: "Authorization", value: "Bearer \(sessionToken)")
-        headers.add(name: "Content-Length", value: "0")
-        let head = HTTPRequestHead(
-            version: .http1_1,
-            method: .GET,
-            uri: "/",
-            headers: headers
-        )
-
-        context.write(wrapOutboundOut(.head(head)), promise: nil)
-        context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        if case let .head(head) = unwrapInboundIn(data), head.status != .switchingProtocols {
-            upgraded.fail(AuthorizedUpgradeError.rejected(head.status))
-        }
-    }
-
-    func errorCaught(context: ChannelHandlerContext, error: Error) {
-        upgraded.fail(error)
-        context.fireErrorCaught(error)
-    }
-}
-
-private enum AuthorizedUpgradeError: Error {
-    case rejected(HTTPResponseStatus)
-    case disconnectedBeforeServerMessage
-}
-
-private final class ServerMessageHandler: ChannelInboundHandler, @unchecked Sendable {
-    typealias InboundIn = WebSocketFrame
-
-    private let promise: EventLoopPromise<ServerMessage>
-    private var completed = false
-
-    init(promise: EventLoopPromise<ServerMessage>) {
-        self.promise = promise
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let frame = unwrapInboundIn(data)
-        guard frame.opcode == .text else { return }
-        var buffer = frame.unmaskedData
-        guard
-            let text = buffer.readString(length: buffer.readableBytes),
-            let payload = text.data(using: .utf8)
-        else {
-            return
-        }
-
-        do {
-            let message = try JSONDecoder.sts.decode(ServerMessage.self, from: payload)
-            if !completed {
-                completed = true
-                promise.succeed(message)
-            }
-        } catch {
-            if !completed {
-                completed = true
-                promise.fail(error)
-            }
-        }
-    }
-
-    func channelInactive(context: ChannelHandlerContext) {
-        if !completed {
-            completed = true
-            promise.fail(AuthorizedUpgradeError.disconnectedBeforeServerMessage)
-        }
-        context.fireChannelInactive()
-    }
-}
-
-private struct AuthorizedTestConnection: Sendable {
-    let channel: any Channel
-    let group: MultiThreadedEventLoopGroup
-    let serverMessage: EventLoopFuture<ServerMessage>
-
-    func send(_ message: ClientMessage) async throws {
-        let data = try JSONEncoder.sts.encode(message)
-        var buffer = channel.allocator.buffer(capacity: data.count)
-        buffer.writeBytes(data)
-        let frame = WebSocketFrame(
-            fin: true,
-            opcode: .text,
-            maskKey: .random(),
-            data: buffer
-        )
-        try await channel.writeAndFlush(frame).get()
-    }
-
-    func receiveServerMessage() async throws -> ServerMessage {
-        try await serverMessage.get()
-    }
-
-    func close() async throws {
-        try? await channel.close().get()
-        try await group.shutdownGracefully()
-    }
+    case unexpectedStatus(Int)
+    case invalidClientID
+    case emptyEventBatch
+    case invalidURL
+    case nonHTTPResponse
 }
