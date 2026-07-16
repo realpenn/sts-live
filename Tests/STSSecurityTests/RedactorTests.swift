@@ -25,4 +25,20 @@ struct RedactorTests {
 
         #expect(Redactor().redact(input) == input)
     }
+
+    @Test func removesCaseSeparatorAndCamelCaseVariants() {
+        let input = """
+        authorization = token short-token
+        X-Goog-Api-Key = cloud-secret
+        {"sessionToken":"session-secret","ephemeral-token":"ephemeral-secret","apiKey":"api-secret"}
+        """
+
+        let output = Redactor().redact(input)
+
+        #expect(!output.contains("short-token"))
+        #expect(!output.contains("cloud-secret"))
+        #expect(!output.contains("session-secret"))
+        #expect(!output.contains("ephemeral-secret"))
+        #expect(!output.contains("api-secret"))
+    }
 }
