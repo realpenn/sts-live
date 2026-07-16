@@ -1,0 +1,8 @@
+{
+  "type": "session.open",
+  "file_path": "/tmp/episode.mkv",
+  "track_id": 2,
+  "media_time": 12.5,
+  "target_language": "zh-Hans",
+  "generation_id": 7
+}
