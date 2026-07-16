@@ -10,6 +10,7 @@ public struct MediaClock: Sendable {
     private struct SampleAnchor: Sendable {
         let mediaTime: Double
         let sampleCursor: Int64
+        let generationID: UInt64
     }
 
     private var sampleAnchor: SampleAnchor?
@@ -20,13 +21,25 @@ public struct MediaClock: Sendable {
     public mutating func anchor(_ anchor: MediaAnchor, sampleCursor: Int64) {
         sampleAnchor = SampleAnchor(
             mediaTime: anchor.mediaTime,
-            sampleCursor: sampleCursor
+            sampleCursor: sampleCursor,
+            generationID: anchor.generationID
         )
         consecutiveLargeDrifts = 0
     }
 
-    public func mediaTime(at sampleCursor: Int64, sampleRate: Double) -> Double? {
-        guard let sampleAnchor, sampleRate.isFinite, sampleRate > 0 else { return nil }
+    public func mediaTime(
+        at sampleCursor: Int64,
+        sampleRate: Double,
+        generationID: UInt64
+    ) -> Double? {
+        guard
+            let sampleAnchor,
+            sampleAnchor.generationID == generationID,
+            sampleRate.isFinite,
+            sampleRate > 0
+        else {
+            return nil
+        }
         let elapsedFrames = Double(sampleCursor) - Double(sampleAnchor.sampleCursor)
         return sampleAnchor.mediaTime + elapsedFrames / sampleRate
     }
