@@ -7,6 +7,15 @@
   },
   "description": "IINA 日文动画实时中文配音",
   "entry": "dist/main.js",
+  "preferencesPage": "preferences.html",
+  "preferenceDefaults": {
+    "targetBufferSeconds": 8,
+    "japaneseResidualDB": -24,
+    "voiceMode": "characterized",
+    "cacheLimitGB": 20,
+    "transcriptionEnabled": true,
+    "diagnosticsEnabled": false
+  },
   "permissions": [
     "file-system",
     "show-osd",
