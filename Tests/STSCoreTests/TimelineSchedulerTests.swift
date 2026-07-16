@@ -10,8 +10,8 @@ struct TimelineSchedulerTests {
         #expect(enqueuedFirst)
         #expect(enqueuedSecond)
 
-        let firstResult = scheduler.schedule(.init(duration: 2.2, generationID: 7))
-        let secondResult = scheduler.schedule(.init(duration: 1, generationID: 7))
+        let firstResult = scheduledAudio(scheduler.schedule(.init(duration: 2.2, generationID: 7)))
+        let secondResult = scheduledAudio(scheduler.schedule(.init(duration: 1, generationID: 7)))
         let first = try #require(firstResult)
         let second = try #require(secondResult)
 
@@ -26,7 +26,7 @@ struct TimelineSchedulerTests {
         let enqueued = scheduler.enqueue(.init(start: 10, end: 12, generationID: 7))
         #expect(enqueued)
 
-        let result = scheduler.schedule(.init(duration: 3, generationID: 7))
+        let result = scheduledAudio(scheduler.schedule(.init(duration: 3, generationID: 7)))
         let scheduled = try #require(result)
 
         #expect(scheduled.rate == 1.15)
@@ -40,7 +40,7 @@ struct TimelineSchedulerTests {
         #expect(enqueued)
 
         let late = scheduler.schedule(.init(duration: 2, generationID: 6))
-        let currentResult = scheduler.schedule(.init(duration: 2, generationID: 7))
+        let currentResult = scheduledAudio(scheduler.schedule(.init(duration: 2, generationID: 7)))
         #expect(late == nil)
         let current = try #require(currentResult)
         #expect(current.start == 10)
@@ -69,15 +69,15 @@ struct TimelineSchedulerTests {
         #expect(secondAccepted)
         #expect(thirdAccepted)
 
-        let overlongResult = scheduler.schedule(.init(duration: 3, generationID: 7))
-        let carriedResult = scheduler.schedule(.init(duration: 2, generationID: 7))
+        let overlongResult = scheduledAudio(scheduler.schedule(.init(duration: 3, generationID: 7)))
+        let carriedResult = scheduledAudio(scheduler.schedule(.init(duration: 2, generationID: 7)))
         let overlong = try #require(overlongResult)
         let carried = try #require(carriedResult)
         #expect(carried.start == overlong.end)
         #expect(carried.start >= overlong.end)
         #expect(scheduler.carriedDelaySeconds > 0)
 
-        let realignedResult = scheduler.schedule(.init(duration: 2, generationID: 7))
+        let realignedResult = scheduledAudio(scheduler.schedule(.init(duration: 2, generationID: 7)))
         let realigned = try #require(realignedResult)
         #expect(realigned.start == 20)
         #expect(realigned.end == 22)
@@ -93,5 +93,50 @@ struct TimelineSchedulerTests {
         #expect(!overlapping)
         #expect(!outOfOrder)
         #expect(scheduler.pendingSegmentCount == 1)
+    }
+
+    @Test func denseDialogueRequestsResynchronizationBeforeDelayExceedsLimit() throws {
+        var scheduler = TimelineScheduler(
+            initialGenerationID: 7,
+            maximumCarrySeconds: 0.5
+        )
+        for index in 0..<10 {
+            let start = 10 + Double(index) * 2.1
+            let accepted = scheduler.enqueue(.init(
+                start: start,
+                end: start + 2,
+                generationID: 7
+            ))
+            #expect(accepted)
+        }
+
+        var scheduledCount = 0
+        var correction: Double?
+        while correction == nil {
+            let result = scheduler.schedule(.init(
+                duration: 2.5,
+                generationID: 7
+            ))
+            let decision = try #require(result)
+            switch decision {
+            case let .scheduled(audio):
+                let nominalStart = 10 + Double(scheduledCount) * 2.1
+                #expect(audio.start - nominalStart <= 0.5)
+                scheduledCount += 1
+            case let .resynchronize(requiredStartCorrection, generationID):
+                #expect(generationID == 7)
+                correction = requiredStartCorrection
+            }
+        }
+
+        #expect(try #require(correction) > 0.5)
+        #expect(scheduledCount < 10)
+    }
+
+    private func scheduledAudio(
+        _ decision: TimelineScheduleDecision?
+    ) -> ScheduledAudio? {
+        guard case let .scheduled(audio) = decision else { return nil }
+        return audio
     }
 }

@@ -27,6 +27,14 @@ describe("protocol fixtures", () => {
     expect(decodeServerMessage(sessionState)).toEqual(sessionState);
   });
 
+  it("requires an explicit degradation_reason field", () => {
+    const { degradation_reason: _, ...missingReason } = sessionState;
+
+    expect(() => decodeServerMessage(missingReason)).toThrow(
+      "degradation_reason must be a stable error or null",
+    );
+  });
+
   it("decodes session.error", () => {
     expect(decodeServerMessage(sessionError)).toEqual(sessionError);
   });

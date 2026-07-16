@@ -187,6 +187,29 @@ public struct SessionStateUpdate: Codable, Equatable, Sendable {
         self.degradationReason = degradationReason
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard container.contains(.degradationReason) else {
+            throw DecodingError.keyNotFound(CodingKeys.degradationReason, .init(
+                codingPath: decoder.codingPath,
+                debugDescription: "degradation_reason must be explicit, using null when absent"
+            ))
+        }
+        state = try container.decode(SessionPhase.self, forKey: .state)
+        bufferSeconds = try container.decode(Double.self, forKey: .bufferSeconds)
+        degradationReason = try container.decodeIfPresent(
+            StableError.self,
+            forKey: .degradationReason
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(state, forKey: .state)
+        try container.encode(bufferSeconds, forKey: .bufferSeconds)
+        try container.encode(degradationReason, forKey: .degradationReason)
+    }
+
     private enum CodingKeys: String, CodingKey {
         case state
         case bufferSeconds = "buffer_seconds"

@@ -36,8 +36,14 @@ public struct ScheduledAudio: Equatable, Sendable {
     }
 }
 
+public enum TimelineScheduleDecision: Equatable, Sendable {
+    case scheduled(ScheduledAudio)
+    case resynchronize(requiredStartCorrection: Double, generationID: UInt64)
+}
+
 public struct TimelineScheduler: Sendable {
     public private(set) var currentGenerationID: UInt64
+    public let maximumCarrySeconds: Double
     public private(set) var carriedDelaySeconds: Double = 0
     private var pendingSegments: [SpeechSegment] = []
     private var lastEnqueuedEnd: Double?
@@ -45,8 +51,14 @@ public struct TimelineScheduler: Sendable {
 
     public var pendingSegmentCount: Int { pendingSegments.count }
 
-    public init(initialGenerationID: UInt64) {
+    public init(
+        initialGenerationID: UInt64,
+        maximumCarrySeconds: Double = 0.5
+    ) {
         currentGenerationID = initialGenerationID
+        self.maximumCarrySeconds = maximumCarrySeconds.isFinite
+            ? max(0, maximumCarrySeconds)
+            : 0.5
     }
 
     @discardableResult
@@ -67,7 +79,9 @@ public struct TimelineScheduler: Sendable {
         return true
     }
 
-    public mutating func schedule(_ translated: TranslatedAudio) -> ScheduledAudio? {
+    public mutating func schedule(
+        _ translated: TranslatedAudio
+    ) -> TimelineScheduleDecision? {
         guard
             translated.generationID == currentGenerationID,
             translated.duration.isFinite,
@@ -77,21 +91,30 @@ public struct TimelineScheduler: Sendable {
             return nil
         }
 
-        pendingSegments.removeFirst()
         let unclampedRate = translated.duration / segment.duration
         let rate = min(1.15, max(0.85, unclampedRate))
         let renderedDuration = translated.duration / rate
         let start = max(segment.start, lastScheduledEnd ?? segment.start)
+        let requiredStartCorrection = start - segment.start
+        guard requiredStartCorrection <= maximumCarrySeconds else {
+            carriedDelaySeconds = requiredStartCorrection
+            return .resynchronize(
+                requiredStartCorrection: requiredStartCorrection,
+                generationID: currentGenerationID
+            )
+        }
+
+        pendingSegments.removeFirst()
         let end = start + renderedDuration
         lastScheduledEnd = end
         carriedDelaySeconds = max(0, end - segment.end)
 
-        return ScheduledAudio(
+        return .scheduled(ScheduledAudio(
             start: start,
             end: end,
             rate: rate,
             generationID: currentGenerationID
-        )
+        ))
     }
 
     public mutating func advanceGeneration(to generationID: UInt64) {

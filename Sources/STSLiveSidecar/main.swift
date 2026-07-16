@@ -80,11 +80,13 @@ enum STSLiveSidecarMain {
                 case let .message(connectionID, message):
                     switch message {
                     case .serviceShutdown:
-                        break eventLoop
+                        if activeSessionOwner == nil || activeSessionOwner == connectionID {
+                            break eventLoop
+                        }
 
                     case .sessionOpen:
                         if let activeSessionOwner, activeSessionOwner != connectionID {
-                            try await server.send(
+                            try? await server.send(
                                 .sessionError(.init(
                                     code: .sessionInUse,
                                     retryable: false,
@@ -97,7 +99,7 @@ enum STSLiveSidecarMain {
                                 activeSessionOwner = connectionID
                                 await lease.sessionStarted()
                             }
-                            try await server.send(
+                            try? await server.send(
                                 .sessionState(.init(
                                     state: .connecting,
                                     bufferSeconds: 0,

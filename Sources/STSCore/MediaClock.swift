@@ -18,13 +18,21 @@ public struct MediaClock: Sendable {
 
     public init() {}
 
-    public mutating func anchor(_ anchor: MediaAnchor, sampleCursor: Int64) {
+    @discardableResult
+    public mutating func anchor(_ anchor: MediaAnchor, sampleCursor: Int64) -> Bool {
+        guard
+            anchor.mediaTime.isFinite,
+            sampleAnchor.map({ anchor.generationID >= $0.generationID }) ?? true
+        else {
+            return false
+        }
         sampleAnchor = SampleAnchor(
             mediaTime: anchor.mediaTime,
             sampleCursor: sampleCursor,
             generationID: anchor.generationID
         )
         consecutiveLargeDrifts = 0
+        return true
     }
 
     public func mediaTime(
