@@ -39,8 +39,12 @@ struct FFmpegDecoderTests {
     }
 
     @Test func rejectsInvalidStartWithoutLaunchingFFmpeg() async {
+        let generationID = UInt64.max
         let stream = FFmpegDecoder().decode(
-            file: mediaFixture("two-track.mkv"), trackID: 0, start: -.infinity, generationID: 1
+            file: mediaFixture("two-track.mkv"),
+            trackID: 0,
+            start: -.infinity,
+            generationID: generationID
         )
         await #expect(throws: MediaError.invalidStartTime) {
             for try await _ in stream {}

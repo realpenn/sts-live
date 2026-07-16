@@ -5,6 +5,18 @@ import Testing
 
 @Suite("Separator backend contract")
 struct SeparatorContractTests {
+    @Test func audioGenerationIdentifierUsesFullWireRange() async throws {
+        let input = PCMBlock(
+            samples: [0, 0],
+            range: 0..<(1.0 / 48_000),
+            generationID: UInt64.max
+        )
+
+        let output = try await ContractSeparatorBackend().separate(input)
+
+        #expect(output.generationID == UInt64.max)
+    }
+
     @Test func separatorPreservesBlockContract() async throws {
         let input = PCMBlock.sineFixture(duration: 1, generationID: 4)
         let output = try await ContractSeparatorBackend().separate(input)
@@ -163,7 +175,7 @@ private struct ContractSeparatorBackend: SeparatorBackend {
 }
 
 private extension PCMBlock {
-    static func sineFixture(duration: Double, generationID: Int) -> PCMBlock {
+    static func sineFixture(duration: Double, generationID: UInt64) -> PCMBlock {
         let frames = Int(duration * 48_000)
         let samples = (0..<frames).flatMap { frame -> [Float] in
             let sample = Float(sin(2 * .pi * 440 * Double(frame) / 48_000)) * 0.1

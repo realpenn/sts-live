@@ -3,9 +3,9 @@ import Foundation
 public struct SpeechSegment: Codable, Equatable, Sendable {
     public let start: Double
     public let end: Double
-    public let generationID: Int
+    public let generationID: UInt64
 
-    public init(start: Double, end: Double, generationID: Int) {
+    public init(start: Double, end: Double, generationID: UInt64) {
         self.start = start
         self.end = end
         self.generationID = generationID
@@ -21,7 +21,7 @@ public struct VADPostProcessor: Sendable {
     public let paddingSeconds: Double
     public let mergeGapSeconds: Double
 
-    private var generationID: Int?
+    private var generationID: UInt64?
     private var lastFrameIndex: Int?
     private var startStreak = 0
     private var startCandidateFrame: Int?
@@ -49,7 +49,7 @@ public struct VADPostProcessor: Sendable {
     public mutating func consume(
         probability: Double,
         frameIndex: Int,
-        generationID: Int
+        generationID: UInt64
     ) -> [SpeechSegment] {
         guard probability.isFinite, frameIndex >= 0 else { return [] }
         if self.generationID != generationID
@@ -97,7 +97,7 @@ public struct VADPostProcessor: Sendable {
         return [segment]
     }
 
-    public mutating func flush(generationID: Int) -> [SpeechSegment] {
+    public mutating func flush(generationID: UInt64) -> [SpeechSegment] {
         guard self.generationID == generationID,
               let activeStartFrame,
               let lastFrameIndex
@@ -114,7 +114,7 @@ public struct VADPostProcessor: Sendable {
         return [segment]
     }
 
-    public mutating func reset(generationID: Int? = nil) {
+    public mutating func reset(generationID: UInt64? = nil) {
         self.generationID = generationID
         lastFrameIndex = nil
         startStreak = 0
@@ -151,7 +151,7 @@ public struct VADPostProcessor: Sendable {
     private func paddedSegment(
         startFrame: Int,
         rawEndSeconds: Double,
-        generationID: Int
+        generationID: UInt64
     ) -> SpeechSegment {
         SpeechSegment(
             start: max(0, Double(startFrame) * frameSeconds - paddingSeconds),
