@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body { margin: 16px; }
+      label { display: block; margin: 4px 0; }
+      input[type="number"] { width: 84px; }
+      .inline { display: inline-block; margin-right: 12px; }
+      .dependency { margin-left: 20px; }
+    </style>
+  </head>
+  <body>
+    <section class="pref-section">
+      <strong>翻译</strong>
+      <label>
+        目标语言
+        <input type="text" value="简体中文（zh-Hans）" disabled />
+      </label>
+      <label>
+        目标缓冲
+        <input
+          type="number"
+          min="5"
+          max="15"
+          step="0.5"
+          data-type="float"
+          data-pref-key="targetBufferSeconds"
+        /> 秒
+      </label>
+      <p class="small secondary pref-help">允许范围为 5—15 秒；运行时也会执行同样的安全钳制。</p>
+    </section>
+
+    <section class="pref-section">
+      <strong>混音</strong>
+      <label>
+        日语残留
+        <input
+          type="number"
+          step="1"
+          data-type="float"
+          data-pref-key="japaneseResidualDB"
+        /> dB
+      </label>
+      <p class="small secondary pref-help">数值越低，对白泄漏越少，但可能损失更多前景音效。</p>
+    </section>
+
+    <section class="pref-section">
+      <strong>配音声线</strong>
+      <label class="inline">
+        <input type="radio" name="voiceMode" value="characterized" />
+        角色化声线
+      </label>
+      <label class="inline">
+        <input id="stable-voice" type="radio" name="voiceMode" value="stable" />
+        稳定单声线
+      </label>
+      <p id="stable-help" class="small secondary pref-help dependency">
+        稳定单声线依赖输入、输出转写；关闭转写后不可选择。
+      </p>
+    </section>
+
+    <section class="pref-section">
+      <strong>缓存与诊断</strong>
+      <label>
+        缓存上限
+        <input
+          type="number"
+          min="0"
+          step="1"
+          data-type="float"
+          data-pref-key="cacheLimitGB"
+        /> GB
+      </label>
+      <label>
+        <input
+          id="transcription"
+          type="checkbox"
+          data-type="bool"
+          data-pref-key="transcriptionEnabled"
+        />
+        开启输入、输出转写
+      </label>
+      <p class="small secondary pref-help">转写有助于诊断和时间轴关联，也可能增加云端费用。</p>
+      <label>
+        <input
+          type="checkbox"
+          data-type="bool"
+          data-pref-key="diagnosticsEnabled"
+        />
+        开启脱敏诊断模式
+      </label>
+    </section>
+
+    <script>
+      (() => {
+        const transcription = document.getElementById("transcription");
+        const stableVoice = document.getElementById("stable-voice");
+        const refreshDependency = () => {
+          stableVoice.disabled = !transcription.checked;
+        };
+        transcription.addEventListener("change", refreshDependency);
+        window.iina.preferences.get("transcriptionEnabled", (enabled) => {
+          transcription.checked = Boolean(enabled);
+          refreshDependency();
+        });
+      })();
+    </script>
+  </body>
+</html>
