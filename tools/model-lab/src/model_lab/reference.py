@@ -36,12 +36,24 @@ def _validate_candidate(candidate: dict[str, Any]) -> None:
             raise ValueError(f"{candidate['identifier']} has invalid SHA-256")
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _download(artifact: dict[str, Any], destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        digest = _sha256(destination)
+        if digest == artifact["sha256"]:
+            return
     temporary = destination.with_suffix(destination.suffix + ".tmp")
     with urllib.request.urlopen(artifact["source_url"]) as response, temporary.open("wb") as output:
         shutil.copyfileobj(response, output)
-    digest = hashlib.sha256(temporary.read_bytes()).hexdigest()
+    digest = _sha256(temporary)
     if digest != artifact["sha256"]:
         temporary.unlink(missing_ok=True)
         raise ValueError(f"checksum mismatch for {artifact['filename']}")
@@ -65,7 +77,7 @@ def prepare(manifest_path: Path, output: Path) -> int:
             _download(artifact, candidate_output / artifact["filename"])
         summary.append({"identifier": candidate["identifier"], "status": "prepared"})
     print(json.dumps({"schema_version": 1, "candidates": summary}, indent=2, sort_keys=True))
-    return 2 if any(item["status"] == "blocked" for item in summary) else 0
+    return 0 if any(item["status"] == "prepared" for item in summary) else 2
 
 
 def main() -> None:

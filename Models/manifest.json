@@ -1,13 +1,12 @@
 {
   "schema_version": 1,
-  "selected_separator": null,
+  "selected_separator": "htdemucs-mlx-f32",
   "candidates": [
     {
       "identifier": "htdemucs-mlx-f32",
       "architecture": "HTDemucs v4",
       "runtime": "Swift MLX/Metal",
-      "status": "blocked",
-      "blocker": "full_xcode_and_metal_toolchain_unavailable",
+      "status": "ready",
       "implementation": {
         "source_url": "https://github.com/kylehowells/demucs-mlx-swift",
         "revision": "ed90a439e17be1859ce3831e27d1a1ae3f101270",
@@ -20,6 +19,13 @@
           "version": "d4519e24ddc2dd4a11d56a193092433d852c3961",
           "sha256": "339d267a7a6983a11eedbdc00413c602a65e9b9103f695fb5c2b2a481cd9d297",
           "license": "MIT"
+        },
+        {
+          "filename": "htdemucs_config.json",
+          "source_url": "https://huggingface.co/mlx-community/demucs-mlx/resolve/d4519e24ddc2dd4a11d56a193092433d852c3961/htdemucs_config.json",
+          "version": "d4519e24ddc2dd4a11d56a193092433d852c3961",
+          "sha256": "9258499513944fc062fbca0f11be425a446ec5702869a87e225323d7a57d2a01",
+          "license": "MIT"
         }
       ]
     },
@@ -28,7 +34,7 @@
       "architecture": "Open-Unmix HQ",
       "runtime": "Core ML",
       "status": "blocked",
-      "blocker": "coreml_conversion_not_run_without_xcode",
+      "blocker": "coreml_conversion_not_implemented",
       "implementation": {
         "source_url": "https://github.com/sigsep/open-unmix-pytorch",
         "revision": "umxhq",
