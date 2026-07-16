@@ -20,6 +20,8 @@ let package = Package(
     products: [
         .library(name: "STSProtocol", targets: ["STSProtocol"]),
         .library(name: "STSCore", targets: ["STSCore"]),
+        .library(name: "STSSecurity", targets: ["STSSecurity"]),
+        .library(name: "STSService", targets: ["STSService"]),
         .executable(name: "sts-live-sidecar", targets: ["STSLiveSidecar"]),
     ],
     dependencies: [
@@ -27,13 +29,30 @@ let package = Package(
             url: "https://github.com/swiftlang/swift-testing.git",
             exact: "6.3.2"
         ),
+        .package(
+            url: "https://github.com/apple/swift-nio.git",
+            exact: "2.101.3"
+        ),
     ],
     targets: [
         .target(name: "STSProtocol"),
         .target(name: "STSCore", dependencies: ["STSProtocol"]),
+        .target(name: "STSSecurity"),
+        .target(
+            name: "STSService",
+            dependencies: [
+                "STSCore",
+                "STSProtocol",
+                "STSSecurity",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOWebSocket", package: "swift-nio"),
+            ]
+        ),
         .executableTarget(
             name: "STSLiveSidecar",
-            dependencies: ["STSCore", "STSProtocol"]
+            dependencies: ["STSCore", "STSProtocol", "STSSecurity", "STSService"]
         ),
         .testTarget(
             name: "STSCoreTests",
@@ -56,6 +75,19 @@ let package = Package(
             dependencies: [
                 "STSCore",
                 "STSProtocol",
+                "STSService",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOWebSocket", package: "swift-nio"),
+                .product(name: "Testing", package: "swift-testing"),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "STSSecurityTests",
+            dependencies: [
+                "STSSecurity",
                 .product(name: "Testing", package: "swift-testing"),
             ],
             linkerSettings: testLinkerSettings
