@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "selected_separator": null,
+  "candidates": [
+    {
+      "identifier": "htdemucs-mlx-f32",
+      "architecture": "HTDemucs v4",
+      "runtime": "Swift MLX/Metal",
+      "status": "blocked",
+      "blocker": "full_xcode_and_metal_toolchain_unavailable",
+      "implementation": {
+        "source_url": "https://github.com/kylehowells/demucs-mlx-swift",
+        "revision": "ed90a439e17be1859ce3831e27d1a1ae3f101270",
+        "license": "MIT"
+      },
+      "artifacts": [
+        {
+          "filename": "htdemucs.safetensors",
+          "source_url": "https://huggingface.co/mlx-community/demucs-mlx/resolve/d4519e24ddc2dd4a11d56a193092433d852c3961/htdemucs.safetensors",
+          "version": "d4519e24ddc2dd4a11d56a193092433d852c3961",
+          "sha256": "339d267a7a6983a11eedbdc00413c602a65e9b9103f695fb5c2b2a481cd9d297",
+          "license": "MIT"
+        }
+      ]
+    },
+    {
+      "identifier": "open-unmix-umxhq",
+      "architecture": "Open-Unmix HQ",
+      "runtime": "Core ML",
+      "status": "blocked",
+      "blocker": "coreml_conversion_not_run_without_xcode",
+      "implementation": {
+        "source_url": "https://github.com/sigsep/open-unmix-pytorch",
+        "revision": "umxhq",
+        "license": "MIT"
+      },
+      "artifacts": []
+    },
+    {
+      "identifier": "uvr-mdx-net-vocal",
+      "architecture": "MDX-Net vocal",
+      "runtime": "Core ML",
+      "status": "blocked",
+      "blocker": "personal_use_weight_and_coreml_conversion_review_pending",
+      "implementation": {
+        "source_url": "https://github.com/Anjok07/ultimatevocalremovergui",
+        "revision": "v5.6",
+        "license": "MIT with model attribution requirement"
+      },
+      "artifacts": []
+    }
+  ]
+}
