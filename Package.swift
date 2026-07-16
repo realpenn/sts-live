@@ -43,6 +43,17 @@ let package = Package(
         ),
     ],
     targets: [
+        .systemLibrary(
+            name: "COnnxRuntime",
+            pkgConfig: "libonnxruntime",
+            providers: [.brew(["onnxruntime"])]
+        ),
+        .target(
+            name: "ONNXRuntimeBridge",
+            dependencies: ["COnnxRuntime"],
+            path: "Sources/STSModels/ONNXRuntimeBridge",
+            publicHeadersPath: "include"
+        ),
         .target(name: "STSProtocol"),
         .target(name: "STSCore", dependencies: ["STSProtocol"]),
         .target(name: "STSMedia"),
@@ -50,8 +61,10 @@ let package = Package(
             name: "STSModels",
             dependencies: [
                 "STSMedia",
+                "ONNXRuntimeBridge",
                 .product(name: "DemucsMLX", package: "demucs-mlx-swift"),
-            ]
+            ],
+            exclude: ["ONNXRuntimeBridge"]
         ),
         .target(name: "STSSecurity"),
         .target(

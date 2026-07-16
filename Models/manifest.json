@@ -1,6 +1,26 @@
 {
   "schema_version": 1,
   "selected_separator": "htdemucs-mlx-f32",
+  "vad": {
+    "identifier": "silero-vad-v6",
+    "architecture": "Silero VAD v6",
+    "runtime": "ONNX Runtime C API 1.27.1",
+    "status": "ready",
+    "implementation": {
+      "source_url": "https://github.com/snakers4/silero-vad",
+      "revision": "fba061dc5559f696e62171e9a0741782b0fdc23c",
+      "license": "MIT"
+    },
+    "artifacts": [
+      {
+        "filename": "silero_vad.onnx",
+        "source_url": "https://raw.githubusercontent.com/snakers4/silero-vad/fba061dc5559f696e62171e9a0741782b0fdc23c/src/silero_vad/data/silero_vad.onnx",
+        "version": "v6.0",
+        "sha256": "597d30b3ec076608d059477bb14cfeffdf951bf5cae370d38f65d33bbfe82004",
+        "license": "MIT"
+      }
+    ]
+  },
   "candidates": [
     {
       "identifier": "htdemucs-mlx-f32",
