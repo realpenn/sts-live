@@ -1,0 +1,7 @@
+{
+  "initial_media_time": 12,
+  "initial_generation_id": 1,
+  "seek_media_time": 24,
+  "seek_generation_id": 2,
+  "target_buffer_seconds": 8
+}

@@ -232,6 +232,55 @@ describe("IINA HTTP sidecar transport", () => {
     expect(http.calls.filter((call) => call.url.endsWith("/v1/events"))).toHaveLength(3);
   });
 
+  it("serializes control POSTs in call order", async () => {
+    const http = new FakeHTTP();
+    const pendingPoll = new Deferred<HTTPResponse>();
+    const firstSend = new Deferred<HTTPResponse>();
+    http.postResponses.push(
+      response(201, { client_id: clientID, next_sequence: 0 }),
+      firstSend.promise,
+      response(202),
+    );
+    http.getResponses.push(pendingPoll.promise);
+    const client = await new IINAHTTPSidecarClientFactory(http).connect(rendezvous, {
+      onMessage: () => undefined,
+      onDisconnect: () => undefined,
+    });
+
+    const first = client.send({
+      type: "player.time",
+      time_pos: 1,
+      event_sequence: 1,
+      generation_id: 1,
+    });
+    const second = client.send({
+      type: "player.time",
+      time_pos: 2,
+      event_sequence: 2,
+      generation_id: 1,
+    });
+    await settle();
+    expect(http.calls.filter((call) => call.url.endsWith("/v1/message"))).toHaveLength(1);
+
+    firstSend.resolve(response(202));
+    await Promise.all([first, second]);
+    expect(http.calls.filter((call) => call.url.endsWith("/v1/message"))
+      .map((call) => call.options.data)).toEqual([
+        {
+          type: "player.time",
+          time_pos: 1,
+          event_sequence: 1,
+          generation_id: 1,
+        },
+        {
+          type: "player.time",
+          time_pos: 2,
+          event_sequence: 2,
+          generation_id: 1,
+        },
+      ]);
+  });
+
   it("performs an independent authenticated health request", async () => {
     const http = new FakeHTTP();
     http.getResponses.push(response(200, { status: "ok" }), response(401));

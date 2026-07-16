@@ -23,6 +23,7 @@ let package = Package(
         .library(name: "STSSecurity", targets: ["STSSecurity"]),
         .library(name: "STSService", targets: ["STSService"]),
         .executable(name: "sts-live-sidecar", targets: ["STSLiveSidecar"]),
+        .executable(name: "sts-fake-sidecar", targets: ["STSFakeSidecar"]),
     ],
     dependencies: [
         .package(
@@ -52,6 +53,10 @@ let package = Package(
         .executableTarget(
             name: "STSLiveSidecar",
             dependencies: ["STSCore", "STSProtocol", "STSSecurity", "STSService"]
+        ),
+        .executableTarget(
+            name: "STSFakeSidecar",
+            dependencies: ["STSProtocol", "STSService"]
         ),
         .testTarget(
             name: "STSCoreTests",
