@@ -3,5 +3,8 @@
 .artifacts/
 .build/
 .swiftpm/
+.venv/
+__pycache__/
+*.pyc
 plugin/dist/
 plugin/node_modules/

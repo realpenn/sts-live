@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "annotation_version": "2026-07-16",
+  "subjective_review_status": "blocked_toolchain_unavailable",
+  "cases": [
+    { "id": "quiet-dialogue", "category": "quiet_dialogue", "status": "pending_generation" },
+    { "id": "dialogue-over-score", "category": "dialogue_with_music", "status": "pending_generation" },
+    { "id": "dialogue-over-effects", "category": "dialogue_with_effects", "status": "pending_generation" },
+    { "id": "overlapping-dialogue", "category": "overlapping_dialogue", "status": "pending_generation" },
+    { "id": "reverberant-dialogue", "category": "reverberant_dialogue", "status": "pending_generation" },
+    { "id": "dialogue-over-dense-score", "category": "dialogue_with_dense_score", "status": "pending_generation" }
+  ]
+}
