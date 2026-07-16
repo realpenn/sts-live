@@ -37,6 +37,8 @@ enum STSLiveSidecarMain {
         let token = makeSessionToken()
         let server = LoopbackServer(sessionToken: token)
         let store = RendezvousStore()
+        let lock = try await store.acquireExclusiveLock(for: rendezvousURL)
+        var publishedRendezvous: Rendezvous?
 
         do {
             let endpoint = try await server.start()
@@ -49,21 +51,83 @@ enum STSLiveSidecarMain {
                 sessionToken: token
             )
             try await store.write(rendezvous, to: rendezvousURL)
+            publishedRendezvous = rendezvous
 
-            var idleShutdown = makeIdleShutdownTask(for: server)
-            for await message in server.messages {
-                idleShutdown.cancel()
-                if message == .serviceShutdown {
-                    break
+            let lease = SidecarLeaseMonitor(now: SystemMonotonicClock().now)
+            let idleShutdown = Task {
+                while !Task.isCancelled {
+                    if await lease.shouldShutDown() {
+                        try? await server.stop()
+                        return
+                    }
+                    try? await Task.sleep(for: .seconds(1))
                 }
-                idleShutdown = makeIdleShutdownTask(for: server)
             }
+            var activeSessionOwner: LoopbackConnectionID?
+
+            eventLoop: for await event in server.events {
+                switch event {
+                case .connected:
+                    await lease.clientConnected()
+
+                case let .disconnected(connectionID):
+                    await lease.clientDisconnected()
+                    if activeSessionOwner == connectionID {
+                        activeSessionOwner = nil
+                        await lease.sessionEnded()
+                    }
+
+                case let .message(connectionID, message):
+                    switch message {
+                    case .serviceShutdown:
+                        break eventLoop
+
+                    case .sessionOpen:
+                        if let activeSessionOwner, activeSessionOwner != connectionID {
+                            try await server.send(
+                                .sessionError(.init(
+                                    code: .sessionInUse,
+                                    retryable: false,
+                                    userMessage: "Another player session is already active."
+                                )),
+                                to: connectionID
+                            )
+                        } else {
+                            if activeSessionOwner == nil {
+                                activeSessionOwner = connectionID
+                                await lease.sessionStarted()
+                            }
+                            try await server.send(
+                                .sessionState(.init(
+                                    state: .connecting,
+                                    bufferSeconds: 0,
+                                    degradationReason: nil
+                                )),
+                                to: connectionID
+                            )
+                        }
+
+                    default:
+                        break
+                    }
+                }
+            }
+
             idleShutdown.cancel()
             try await server.stop()
-            try? FileManager.default.removeItem(at: rendezvousURL)
+            if let publishedRendezvous {
+                _ = try await store.remove(ifMatching: publishedRendezvous, from: rendezvousURL)
+            }
+            lock.release()
         } catch {
             try? await server.stop()
-            try? FileManager.default.removeItem(at: rendezvousURL)
+            if let publishedRendezvous {
+                _ = try? await store.remove(
+                    ifMatching: publishedRendezvous,
+                    from: rendezvousURL
+                )
+            }
+            lock.release()
             throw error
         }
     }
@@ -73,18 +137,34 @@ enum STSLiveSidecarMain {
             .replacingOccurrences(of: "-", with: "")
             .lowercased()
     }
+}
 
-    private static func makeIdleShutdownTask(
-        for server: LoopbackServer
-    ) -> Task<Void, Never> {
-        Task {
-            do {
-                try await Task.sleep(for: .seconds(60))
-                try await server.stop()
-            } catch {
-                // Cancellation is the normal path when a client message refreshes the lease.
-            }
-        }
+private actor SidecarLeaseMonitor {
+    private let clock = SystemMonotonicClock()
+    private var lease: ClientLease
+
+    init(now: Duration) {
+        lease = ClientLease(now: now)
+    }
+
+    func clientConnected() {
+        lease.clientConnected(at: clock.now)
+    }
+
+    func clientDisconnected() {
+        lease.clientDisconnected(at: clock.now)
+    }
+
+    func sessionStarted() {
+        lease.sessionStarted(at: clock.now)
+    }
+
+    func sessionEnded() {
+        lease.sessionEnded(at: clock.now)
+    }
+
+    func shouldShutDown() -> Bool {
+        lease.shouldShutDown(at: clock.now)
     }
 }
 

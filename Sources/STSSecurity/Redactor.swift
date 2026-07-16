@@ -1,22 +1,22 @@
 import Foundation
 
 public struct Redactor: Sendable {
-    private static let patterns: [(pattern: String, replacement: String)] = [
-        (
-            #"(?i)(authorization\s*:\s*(?:bearer|token)\s+)[^\s,;]+"#,
-            "$1[REDACTED]"
+    private static let patterns: [CompiledPattern] = [
+        .init(
+            #"(?i)(authorization\s*[:=]\s*(?:bearer|token)\s+)[^\s,;]+"#,
+            replacement: "$1[REDACTED]"
         ),
-        (
-            #"(?i)(x-goog-api-key\s*:\s*)[^\s,;]+"#,
-            "$1[REDACTED]"
+        .init(
+            #"(?i)(x-goog-api-key\s*[:=]\s*)[^\s,;]+"#,
+            replacement: "$1[REDACTED]"
         ),
-        (
-            #"(?i)(\"(?:session_token|ephemeral_token|api_key)\"\s*:\s*\")([^\"]*)(\")"#,
-            "$1[REDACTED]$3"
+        .init(
+            #"(?i)(\"(?:session[_-]?token|ephemeral[_-]?token|api[_-]?key)\"\s*:\s*\")([^\"]*)(\")"#,
+            replacement: "$1[REDACTED]$3"
         ),
-        (
-            #"(?i)\b(session_token|ephemeral_token|api_key)\b(\s*[:=]\s*)[^\s,;}]+"#,
-            "$1$2[REDACTED]"
+        .init(
+            #"(?i)\b(session[_-]?token|ephemeral[_-]?token|api[_-]?key)\b(\s*[:=]\s*)[^\s,;}\"]+"#,
+            replacement: "$1$2[REDACTED]"
         ),
     ]
 
@@ -30,14 +30,8 @@ public struct Redactor: Sendable {
         var output = input
 
         for entry in Self.patterns {
-            guard let expression = try? NSRegularExpression(
-                pattern: entry.pattern,
-                options: []
-            ) else {
-                continue
-            }
             let range = NSRange(output.startIndex..<output.endIndex, in: output)
-            output = expression.stringByReplacingMatches(
+            output = entry.expression.stringByReplacingMatches(
                 in: output,
                 options: [],
                 range: range,
@@ -50,5 +44,15 @@ public struct Redactor: Sendable {
         }
 
         return output
+    }
+}
+
+private struct CompiledPattern: @unchecked Sendable {
+    let expression: NSRegularExpression
+    let replacement: String
+
+    init(_ pattern: String, replacement: String) {
+        expression = try! NSRegularExpression(pattern: pattern)
+        self.replacement = replacement
     }
 }

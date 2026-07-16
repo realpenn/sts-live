@@ -18,6 +18,21 @@ public struct LoopbackEndpoint: Equatable, Sendable {
 public enum LoopbackServerError: Error, Equatable, Sendable {
     case emptySessionToken
     case invalidBoundAddress
+    case connectionNotFound(LoopbackConnectionID)
+}
+
+public struct LoopbackConnectionID: Hashable, Equatable, Sendable {
+    public let rawValue: UUID
+
+    public init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+public enum LoopbackEvent: Equatable, Sendable {
+    case connected(LoopbackConnectionID)
+    case message(connectionID: LoopbackConnectionID, message: ClientMessage)
+    case disconnected(LoopbackConnectionID)
 }
 
 public enum LocalAuthorization {
@@ -51,21 +66,19 @@ public enum LocalAuthorization {
 }
 
 public actor LoopbackServer {
-    public nonisolated let messages: AsyncStream<ClientMessage>
+    public nonisolated let events: AsyncStream<LoopbackEvent>
 
     private let sessionToken: String
-    private let continuation: AsyncStream<ClientMessage>.Continuation
+    private let continuation: AsyncStream<LoopbackEvent>.Continuation
+    private let connections = ConnectionRegistry()
     private var group: MultiThreadedEventLoopGroup?
     private var serverChannel: (any Channel)?
     private var endpoint: LoopbackEndpoint?
 
     public init(sessionToken: String) {
         self.sessionToken = sessionToken
-        let stream = AsyncStream.makeStream(
-            of: ClientMessage.self,
-            bufferingPolicy: .bufferingNewest(64)
-        )
-        messages = stream.stream
+        let stream = AsyncStream.makeStream(of: LoopbackEvent.self)
+        events = stream.stream
         continuation = stream.continuation
     }
 
@@ -78,28 +91,8 @@ public actor LoopbackServer {
         let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let sessionToken = self.sessionToken
         let continuation = self.continuation
+        let connections = self.connections
         let fallbackHandlerName = "sts-http-fallback"
-
-        let upgrader = NIOWebSocketServerUpgrader(
-            shouldUpgrade: { channel, request in
-                let authorized = LocalAuthorization.accepts(
-                    header: request.headers.first(name: "Authorization"),
-                    sessionToken: sessionToken
-                )
-                return channel.eventLoop.makeSucceededFuture(authorized ? HTTPHeaders() : nil)
-            },
-            upgradePipelineHandler: { channel, _ in
-                channel.pipeline.removeHandler(name: fallbackHandlerName).flatMap {
-                    channel.pipeline.addHandler(
-                        ClientMessageWebSocketHandler(continuation: continuation)
-                    )
-                }
-            }
-        )
-        let upgradeConfiguration: NIOHTTPServerUpgradeSendableConfiguration = (
-            upgraders: [upgrader],
-            completionHandler: { _ in }
-        )
 
         do {
             let channel = try await ServerBootstrap(group: eventLoopGroup)
@@ -108,7 +101,37 @@ public actor LoopbackServer {
                     value: 1
                 )
                 .childChannelInitializer { channel in
-                    channel.pipeline.configureHTTPServerPipeline(
+                    let connectionID = LoopbackConnectionID()
+                    let upgrader = NIOWebSocketServerUpgrader(
+                        shouldUpgrade: { channel, request in
+                            let authorized = LocalAuthorization.accepts(
+                                header: request.headers.first(name: "Authorization"),
+                                sessionToken: sessionToken
+                            )
+                            return channel.eventLoop.makeSucceededFuture(
+                                authorized ? HTTPHeaders() : nil
+                            )
+                        },
+                        upgradePipelineHandler: { channel, _ in
+                            channel.pipeline.removeHandler(name: fallbackHandlerName).flatMap {
+                                channel.pipeline.addHandler(
+                                    ClientMessageWebSocketHandler(
+                                        connectionID: connectionID,
+                                        continuation: continuation,
+                                        connections: connections
+                                    )
+                                )
+                            }.map {
+                                connections.insert(channel, for: connectionID)
+                                continuation.yield(.connected(connectionID))
+                            }
+                        }
+                    )
+                    let upgradeConfiguration: NIOHTTPServerUpgradeSendableConfiguration = (
+                        upgraders: [upgrader],
+                        completionHandler: { _ in }
+                    )
+                    return channel.pipeline.configureHTTPServerPipeline(
                         withServerUpgrade: upgradeConfiguration
                     ).flatMap {
                         channel.pipeline.addHandler(
@@ -145,6 +168,21 @@ public actor LoopbackServer {
         }
     }
 
+    public func send(
+        _ message: ServerMessage,
+        to connectionID: LoopbackConnectionID
+    ) async throws {
+        guard let channel = connections.channel(for: connectionID) else {
+            throw LoopbackServerError.connectionNotFound(connectionID)
+        }
+
+        let payload = try JSONEncoder.sts.encode(message)
+        var buffer = channel.allocator.buffer(capacity: payload.count)
+        buffer.writeBytes(payload)
+        let frame = WebSocketFrame(fin: true, opcode: .text, data: buffer)
+        try await channel.writeAndFlush(frame).get()
+    }
+
     public func stop() async throws {
         var firstError: Error?
 
@@ -157,6 +195,15 @@ public actor LoopbackServer {
         }
         serverChannel = nil
         endpoint = nil
+
+        for channel in connections.channels() {
+            do {
+                try await channel.close().get()
+            } catch {
+                firstError = firstError ?? error
+            }
+        }
+        connections.removeAll()
 
         if let group {
             do {
@@ -171,6 +218,42 @@ public actor LoopbackServer {
         if let firstError {
             throw firstError
         }
+    }
+}
+
+private final class ConnectionRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var channelsByID: [LoopbackConnectionID: any Channel] = [:]
+
+    func insert(_ channel: any Channel, for connectionID: LoopbackConnectionID) {
+        lock.lock()
+        channelsByID[connectionID] = channel
+        lock.unlock()
+    }
+
+    func channel(for connectionID: LoopbackConnectionID) -> (any Channel)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return channelsByID[connectionID]
+    }
+
+    @discardableResult
+    func remove(_ connectionID: LoopbackConnectionID) -> (any Channel)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return channelsByID.removeValue(forKey: connectionID)
+    }
+
+    func channels() -> [any Channel] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(channelsByID.values)
+    }
+
+    func removeAll() {
+        lock.lock()
+        channelsByID.removeAll()
+        lock.unlock()
     }
 }
 
@@ -219,10 +302,18 @@ private final class ClientMessageWebSocketHandler: ChannelInboundHandler, @unche
     typealias InboundIn = WebSocketFrame
     typealias OutboundOut = WebSocketFrame
 
-    private let continuation: AsyncStream<ClientMessage>.Continuation
+    private let connectionID: LoopbackConnectionID
+    private let continuation: AsyncStream<LoopbackEvent>.Continuation
+    private let connections: ConnectionRegistry
 
-    init(continuation: AsyncStream<ClientMessage>.Continuation) {
+    init(
+        connectionID: LoopbackConnectionID,
+        continuation: AsyncStream<LoopbackEvent>.Continuation,
+        connections: ConnectionRegistry
+    ) {
+        self.connectionID = connectionID
         self.continuation = continuation
+        self.connections = connections
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -239,7 +330,7 @@ private final class ClientMessageWebSocketHandler: ChannelInboundHandler, @unche
                 context.close(promise: nil)
                 return
             }
-            continuation.yield(message)
+            continuation.yield(.message(connectionID: connectionID, message: message))
 
         case .ping:
             let pong = WebSocketFrame(
@@ -259,5 +350,12 @@ private final class ClientMessageWebSocketHandler: ChannelInboundHandler, @unche
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
         context.close(promise: nil)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        if connections.remove(connectionID) != nil {
+            continuation.yield(.disconnected(connectionID))
+        }
+        context.fireChannelInactive()
     }
 }

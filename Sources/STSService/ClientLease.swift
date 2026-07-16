@@ -11,11 +11,13 @@ public struct SystemMonotonicClock: Sendable {
 public struct ClientLease: Equatable, Sendable {
     public let idleTimeout: Duration
     public private(set) var activeClientCount: Int
+    public private(set) var activeSessionCount: Int
     private var idleSince: Duration?
 
     public init(idleTimeout: Duration = .seconds(60), now: Duration) {
         self.idleTimeout = idleTimeout
         activeClientCount = 0
+        activeSessionCount = 0
         idleSince = now
     }
 
@@ -25,20 +27,40 @@ public struct ClientLease: Equatable, Sendable {
     }
 
     public mutating func clientDisconnected(at now: Duration) {
+        let wasActive = hasActiveWork
         activeClientCount = max(0, activeClientCount - 1)
-        if activeClientCount == 0 {
-            idleSince = now
-        }
+        markIdleIfNeeded(wasActive: wasActive, at: now)
+    }
+
+    public mutating func sessionStarted(at now: Duration) {
+        activeSessionCount += 1
+        idleSince = nil
+    }
+
+    public mutating func sessionEnded(at now: Duration) {
+        let wasActive = hasActiveWork
+        activeSessionCount = max(0, activeSessionCount - 1)
+        markIdleIfNeeded(wasActive: wasActive, at: now)
     }
 
     public mutating func recordActivity(at now: Duration) {
-        if activeClientCount == 0 {
+        if !hasActiveWork {
             idleSince = now
         }
     }
 
     public func shouldShutDown(at now: Duration) -> Bool {
-        guard activeClientCount == 0, let idleSince else { return false }
+        guard !hasActiveWork, let idleSince else { return false }
         return now - idleSince >= idleTimeout
+    }
+
+    private var hasActiveWork: Bool {
+        activeClientCount > 0 || activeSessionCount > 0
+    }
+
+    private mutating func markIdleIfNeeded(wasActive: Bool, at now: Duration) {
+        if wasActive, !hasActiveWork {
+            idleSince = now
+        }
     }
 }
