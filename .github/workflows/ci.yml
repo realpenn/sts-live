@@ -19,6 +19,11 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
+      - name: Install FFmpeg media tools
+        run: |
+          if [[ ! -x /opt/homebrew/bin/ffmpeg || ! -x /opt/homebrew/bin/ffprobe ]]; then
+            brew install ffmpeg
+          fi
       - name: Resolve dependencies
         run: swift package resolve
       - name: Run tests
