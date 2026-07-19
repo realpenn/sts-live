@@ -26,12 +26,14 @@ public enum VoiceModeStateReason: Equatable, Sendable {
     case userRequested
     case objectiveAudioFailure(AudioHealthFailure)
     case translationFailure(AudioHealthFailure)
+    case transcriptionUnavailable
 }
 
 public enum VoiceModeTransition: Equatable, Sendable {
     case unchanged(mode: VoiceMode)
     case queued(mode: VoiceMode, reason: VoiceModeStateReason)
     case applied(mode: VoiceMode, reason: VoiceModeStateReason)
+    case cancelled(mode: VoiceMode, reason: VoiceModeStateReason)
     case rejected(VoiceModeRejectionReason)
 }
 
@@ -46,22 +48,28 @@ public final class VoiceModeController: @unchecked Sendable {
         var mode = VoiceMode.characterized
         var pending: (mode: VoiceMode, reason: VoiceModeStateReason)?
         var statusReason: VoiceModeStateReason?
+        var inputTranscriptionEnabled: Bool
+        var outputTranscriptionEnabled: Bool
+
+        var transcriptionsAvailable: Bool {
+            inputTranscriptionEnabled && outputTranscriptionEnabled
+        }
     }
 
     private let lock = NSLock()
-    private let inputTranscriptionEnabled: Bool
-    private let outputTranscriptionEnabled: Bool
     private let monitor: AudioHealthMonitor
-    private var state = State()
+    private var state: State
 
     public init(
         inputTranscriptionEnabled: Bool,
         outputTranscriptionEnabled: Bool,
         monitor: AudioHealthMonitor = AudioHealthMonitor()
     ) {
-        self.inputTranscriptionEnabled = inputTranscriptionEnabled
-        self.outputTranscriptionEnabled = outputTranscriptionEnabled
         self.monitor = monitor
+        self.state = State(
+            inputTranscriptionEnabled: inputTranscriptionEnabled,
+            outputTranscriptionEnabled: outputTranscriptionEnabled
+        )
     }
 
     public convenience init(
@@ -88,17 +96,21 @@ public final class VoiceModeController: @unchecked Sendable {
     }
 
     public var stableVoiceAvailability: StableVoiceAvailability {
-        transcriptionsAvailable
-            ? .available
-            : .unavailable(reason: .transcriptionRequired)
+        lock.withLock {
+            state.transcriptionsAvailable
+                ? .available
+                : .unavailable(reason: .transcriptionRequired)
+        }
     }
 
     public var cacheVoiceMode: VoiceCacheMode {
-        switch mode {
-        case .characterized:
-            .geminiNative
-        case .stable:
-            SystemVoiceRenderer.cacheVoiceMode
+        lock.withLock {
+            switch state.mode {
+            case .characterized:
+                .geminiNative
+            case .stable:
+                SystemVoiceRenderer.cacheVoiceMode
+            }
         }
     }
 
@@ -107,11 +119,10 @@ public final class VoiceModeController: @unchecked Sendable {
         _ requestedMode: VoiceMode,
         isDialogueGap: Bool = false
     ) -> VoiceModeTransition {
-        guard requestedMode != .stable || transcriptionsAvailable else {
-            return .rejected(.transcriptionRequired)
-        }
-
-        return lock.withLock {
+        lock.withLock {
+            guard requestedMode != .stable || state.transcriptionsAvailable else {
+                return .rejected(.transcriptionRequired)
+            }
             guard requestedMode != state.mode else {
                 state.pending = nil
                 return .unchanged(mode: state.mode)
@@ -124,6 +135,33 @@ public final class VoiceModeController: @unchecked Sendable {
             }
             state.pending = (requestedMode, .userRequested)
             return .queued(mode: requestedMode, reason: .userRequested)
+        }
+    }
+
+    @discardableResult
+    public func updateTranscriptionSettings(
+        inputEnabled: Bool,
+        outputEnabled: Bool
+    ) -> VoiceModeTransition {
+        lock.withLock {
+            state.inputTranscriptionEnabled = inputEnabled
+            state.outputTranscriptionEnabled = outputEnabled
+            guard !state.transcriptionsAvailable else {
+                return .unchanged(mode: state.mode)
+            }
+            state.statusReason = .transcriptionUnavailable
+            if state.pending?.mode == .stable {
+                state.pending = nil
+                return .cancelled(mode: .stable, reason: .transcriptionUnavailable)
+            }
+            if state.mode == .stable {
+                state.pending = (.characterized, .transcriptionUnavailable)
+                return .queued(
+                    mode: .characterized,
+                    reason: .transcriptionUnavailable
+                )
+            }
+            return .unchanged(mode: state.mode)
         }
     }
 
@@ -142,29 +180,26 @@ public final class VoiceModeController: @unchecked Sendable {
 
     @discardableResult
     public func handle(
-        _ signal: HealthSignal,
-        transcript: String?
-    ) -> VoiceHealthDisposition {
-        guard let reason = monitor.failure(for: signal) else {
-            return .noChange
-        }
-        guard transcriptionsAvailable,
-              monitor.action(for: signal, transcript: transcript) == .switchToStableVoice
-        else {
-            lock.withLock {
-                state.statusReason = .translationFailure(reason)
-            }
-            return .handleTranslationFailure(reason: reason)
-        }
-        lock.withLock {
-            state.mode = .stable
-            state.pending = nil
-            state.statusReason = .objectiveAudioFailure(reason)
-        }
-        return .switchedToStableVoice(reason: reason)
+        _ observation: AudioHealthObservation
+    ) -> [VoiceHealthDisposition] {
+        monitor.observe(observation).map(handle)
     }
 
-    private var transcriptionsAvailable: Bool {
-        inputTranscriptionEnabled && outputTranscriptionEnabled
+    private func handle(_ incident: AudioHealthIncident) -> VoiceHealthDisposition {
+        lock.withLock {
+            guard incident.action == .switchToStableVoice,
+                  state.transcriptionsAvailable
+            else {
+                state.statusReason = .translationFailure(incident.failure)
+                return .handleTranslationFailure(reason: incident.failure)
+            }
+            guard state.mode == .characterized else {
+                return .noChange
+            }
+            state.mode = .stable
+            state.pending = nil
+            state.statusReason = .objectiveAudioFailure(incident.failure)
+            return .switchedToStableVoice(reason: incident.failure)
+        }
     }
 }

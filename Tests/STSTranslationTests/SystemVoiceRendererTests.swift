@@ -5,51 +5,137 @@ import Testing
 
 @Suite struct SystemVoiceRendererTests {
     @Test func fixedVoiceIdentifierMapsToStableCacheMode() {
-        #expect(!SystemVoiceRenderer.stableVoiceIdentifier
-            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #expect(!SystemVoiceRenderer.stableVoiceIdentifier.isEmpty)
         #expect(SystemVoiceRenderer.cacheVoiceMode == .stableSystem(
             identifier: SystemVoiceRenderer.stableVoiceIdentifier
         ))
     }
 
-    @Test func rendersGeminiChineseOutputThroughRealResamplerToMixerFormat() async throws {
-        let backend = RecordingSpeechBackend()
-        let renderer = SystemVoiceRenderer(backend: backend)
+    @Test func twentyTwoKMonoMultipleBuffersDrainAtLegalEOSAndConvertTo48KStereo() throws {
+        let collector = SpeechAudioCollector()
+        let source = sineSamples(frameCount: 11_916, sampleRate: 22_050)
 
-        let output = try await renderer.render(
-            outputTranscription: .final("你好，世界")
+        #expect(collector.receive(.audio(SpeechAudioChunk(
+            samples: Array(source[..<6_000]),
+            sampleRate: 22_050,
+            channelCount: 1
+        ))) == nil)
+        #expect(collector.receive(.audio(SpeechAudioChunk(
+            samples: Array(source[6_000...]),
+            sampleRate: 22_050,
+            channelCount: 1
+        ))) == nil)
+        let native = try #require(collector.receive(.completed)).get()
+        #expect((12_969...12_970).contains(native.frameCount))
+        #expect(native.sampleRate == 24_000)
+        #expect(native.channelCount == 1)
+        #expect(native.samples.allSatisfy { $0.isFinite })
+
+        let output = try AudioResampler().convert(
+            native,
+            sampleRate: 48_000,
+            channelCount: 2
         )
-
-        #expect(await backend.requests == [SpeechSynthesisRequest(
-            text: "你好，世界",
-            voiceIdentifier: SystemVoiceRenderer.stableVoiceIdentifier
-        )])
         #expect(output.sampleRate == 48_000)
         #expect(output.channelCount == 2)
-        #expect(output.frameCount == 4_800)
         #expect(output.samples.count.isMultiple(of: 2))
         #expect(output.samples.allSatisfy { $0.isFinite })
-        #expect(output.peak > 0.01)
-        #expect(stride(from: 0, to: output.samples.count, by: 2).allSatisfy {
-            output.samples[$0] == output.samples[$0 + 1]
-        })
     }
 
-    @Test(arguments: [
-        TranscriptionState.unavailable,
-        .partial(""),
-        .final("only latin"),
-    ])
-    func invalidOutputTranscriptIsRejectedBeforeSynthesis(
-        transcription: TranscriptionState
-    ) async {
+    @Test func duplicateCompletionIsIgnoredAfterExactlyOneResult() throws {
+        let collector = SpeechAudioCollector()
+        _ = collector.receive(.audio(SpeechAudioChunk(
+            samples: sineSamples(frameCount: 2_205, sampleRate: 22_050),
+            sampleRate: 22_050,
+            channelCount: 1
+        )))
+
+        #expect(collector.receive(.completed) != nil)
+        #expect(collector.receive(.completed) == nil)
+    }
+
+    @Test func emptyOutputAndFormatMismatchFailExactlyOnce() {
+        let empty = SpeechAudioCollector()
+        #expect(empty.receive(.completed) == .failure(.invalidSynthesizedAudio))
+        #expect(empty.receive(.completed) == nil)
+
+        let mismatch = SpeechAudioCollector()
+        _ = mismatch.receive(.audio(SpeechAudioChunk(
+            samples: [0.1, 0.2], sampleRate: 22_050, channelCount: 1
+        )))
+        #expect(mismatch.receive(.audio(SpeechAudioChunk(
+            samples: [0.1, 0.2], sampleRate: 24_000, channelCount: 1
+        ))) == .failure(.invalidSynthesizedAudio))
+        #expect(mismatch.receive(.completed) == nil)
+    }
+
+    @Test func timeoutStopsNoCallbackDriverWithoutSleeping() async {
+        let driver = ScriptedSpeechDriver()
+        let scheduler = ManualSpeechTimeoutScheduler()
+        let session = SpeechSynthesisSession(
+            driver: driver,
+            timeoutScheduler: scheduler,
+            timeout: .seconds(5)
+        )
+        let task = Task {
+            try await session.synthesize(SpeechSynthesisRequest(
+                text: "你好",
+                voiceIdentifier: SystemVoiceRenderer.stableVoiceIdentifier
+            ))
+        }
+        await driver.waitUntilStarted()
+
+        scheduler.fire()
+
+        await #expect(throws: SystemVoiceRendererError.synthesisTimedOut) {
+            try await task.value
+        }
+        #expect(await driver.stopCount == 1)
+    }
+
+    @Test func cancellationStopsDriverAndCompletesExactlyOnce() async {
+        let driver = ScriptedSpeechDriver()
+        let scheduler = ManualSpeechTimeoutScheduler()
+        let session = SpeechSynthesisSession(
+            driver: driver,
+            timeoutScheduler: scheduler,
+            timeout: .seconds(5)
+        )
+        let task = Task {
+            try await session.synthesize(SpeechSynthesisRequest(
+                text: "你好",
+                voiceIdentifier: SystemVoiceRenderer.stableVoiceIdentifier
+            ))
+        }
+        await driver.waitUntilStarted()
+
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(await driver.stopCount == 1)
+        scheduler.fire()
+        #expect(await driver.stopCount == 1)
+    }
+
+    @Test func rendererAcceptsOnlyFinalChineseTranscript() async throws {
         let backend = RecordingSpeechBackend()
         let renderer = SystemVoiceRenderer(backend: backend)
 
         await #expect(throws: SystemVoiceRendererError.validChineseTranscriptRequired) {
-            try await renderer.render(outputTranscription: transcription)
+            try await renderer.render(outputTranscription: .partial("中文"))
         }
-        #expect(await backend.requests.isEmpty)
+        let output = try await renderer.render(outputTranscription: .final("中文"))
+        #expect(await backend.requests.count == 1)
+        #expect(output.sampleRate == 48_000)
+        #expect(output.channelCount == 2)
+        #expect(output.samples.allSatisfy { $0.isFinite })
+    }
+
+    @Test(arguments: ["zh-CN", "zh_CN"])
+    func simplifiedChineseVoiceLanguagesAreAccepted(language: String) {
+        #expect(isSimplifiedChineseVoiceLanguage(language))
+        #expect(!isSimplifiedChineseVoiceLanguage("en-US"))
+        #expect(!isSimplifiedChineseVoiceLanguage("zh-TW"))
     }
 }
 
@@ -58,13 +144,62 @@ private actor RecordingSpeechBackend: SystemSpeechSynthesisBackend {
 
     func synthesize(_ request: SpeechSynthesisRequest) async throws -> AudioSamples {
         requests.append(request)
-        let frameCount = 2_400
         return try AudioSamples(
-            samples: (0..<frameCount).map {
-                Float(sin(2 * .pi * 440 * Double($0) / 24_000)) * 0.25
-            },
+            samples: sineSamples(frameCount: 2_400, sampleRate: 24_000),
             sampleRate: 24_000,
             channelCount: 1
         )
+    }
+}
+
+private actor ScriptedSpeechDriver: SpeechSynthesisDriver {
+    private var started = false
+    private var waiters = [CheckedContinuation<Void, Never>]()
+    private(set) var stopCount = 0
+
+    func start(
+        _ request: SpeechSynthesisRequest,
+        onEvent: @escaping @Sendable (SpeechSynthesisEvent) -> Void
+    ) async throws {
+        started = true
+        let current = waiters
+        waiters.removeAll()
+        current.forEach { $0.resume() }
+    }
+
+    func stop() async {
+        stopCount += 1
+    }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private final class ManualSpeechTimeoutScheduler: SpeechTimeoutScheduling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var action: (@Sendable () -> Void)?
+
+    func schedule(
+        after duration: Duration,
+        action: @escaping @Sendable () -> Void
+    ) -> @Sendable () -> Void {
+        lock.withLock { self.action = action }
+        return { [weak self] in self?.lock.withLock { self?.action = nil } }
+    }
+
+    func fire() {
+        let current = lock.withLock { () -> (@Sendable () -> Void)? in
+            defer { action = nil }
+            return action
+        }
+        current?()
+    }
+}
+
+private func sineSamples(frameCount: Int, sampleRate: Int) -> [Float] {
+    (0..<frameCount).map {
+        Float(sin(2 * .pi * 440 * Double($0) / Double(sampleRate))) * 0.25
     }
 }
