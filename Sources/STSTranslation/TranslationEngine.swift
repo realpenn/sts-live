@@ -140,14 +140,30 @@ public enum TranslationFault: Equatable, Sendable {
     case protocolViolation
 }
 
+public enum TranslationResponseCompletionReason: Equatable, Sendable {
+    case normal
+    case interrupted
+}
+
 public enum TranslationEvent: Equatable, Sendable {
     case session(generationID: UInt64, TranslationSessionEvent)
     case output(TranslationOutput)
+    /// A vendor-neutral strict final barrier for one response. Every output for the
+    /// response is emitted first; `normal` maps to `turnComplete`, `interrupted`
+    /// maps to an explicit interruption, and Gemini `generationComplete` is not
+    /// this barrier.
+    case responseCompleted(
+        generationID: UInt64,
+        responseSequence: UInt64,
+        reason: TranslationResponseCompletionReason
+    )
     case fault(generationID: UInt64, TranslationFault)
 
     public var generationID: UInt64 {
         switch self {
-        case let .session(generationID, _), let .fault(generationID, _):
+        case let .session(generationID, _),
+             let .responseCompleted(generationID, _, _),
+             let .fault(generationID, _):
             generationID
         case let .output(output):
             output.generationID

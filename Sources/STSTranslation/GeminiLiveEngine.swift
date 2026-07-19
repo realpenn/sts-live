@@ -477,22 +477,40 @@ public actor GeminiLiveEngine: TranslationEngine {
                 fragment: transcription.text
             )
         }
-        let generationComplete = content.generationComplete ?? false
+        let inputTranscriptionBeforeCompletion = turn.inputTranscription
+        let outputTranscriptionBeforeCompletion = turn.outputTranscription
         let turnComplete = content.turnComplete ?? false
-        if generationComplete || turnComplete {
+        let interrupted = content.interrupted ?? false
+        if turnComplete || interrupted {
             turn.inputTranscription = finalized(turn.inputTranscription)
             turn.outputTranscription = finalized(turn.outputTranscription)
         }
+        let finalizedExistingTranscription =
+            turn.inputTranscription != inputTranscriptionBeforeCompletion
+            || turn.outputTranscription != outputTranscriptionBeforeCompletion
 
-        emit(.output(TranslationOutput(
-            generationID: turn.binding.generationID,
-            sourceSegmentID: turn.binding.segmentID,
-            sourceMediaRange: turn.binding.mediaRange,
-            responseSequence: turn.responseSequence,
-            pcm: pcm,
-            inputTranscription: turn.inputTranscription,
-            outputTranscription: turn.outputTranscription
-        )))
+        if content.modelTurn != nil
+            || content.inputTranscription != nil
+            || content.outputTranscription != nil
+            || finalizedExistingTranscription
+        {
+            emit(.output(TranslationOutput(
+                generationID: turn.binding.generationID,
+                sourceSegmentID: turn.binding.segmentID,
+                sourceMediaRange: turn.binding.mediaRange,
+                responseSequence: turn.responseSequence,
+                pcm: pcm,
+                inputTranscription: turn.inputTranscription,
+                outputTranscription: turn.outputTranscription
+            )))
+        }
+        if turnComplete || interrupted {
+            emit(.responseCompleted(
+                generationID: turn.binding.generationID,
+                responseSequence: turn.responseSequence,
+                reason: interrupted ? .interrupted : .normal
+            ))
+        }
         finishTurnIfNeeded(&turn, content: content)
     }
 

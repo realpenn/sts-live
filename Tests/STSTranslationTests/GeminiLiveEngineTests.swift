@@ -145,6 +145,156 @@ struct GeminiLiveEngineTests {
         }
     }
 
+    @Test func generationCompleteWaitsForLateResponseDataBeforeNormalCompletion() async throws {
+        try await withServer(.normal) { fake in
+            let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: ScriptedGeminiTransport(connections: [connection])
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 36))
+            try await connection.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 6.0..<6.4,
+                segmentID: 3_601,
+                generationID: 36
+            ))
+
+            connection.deliver(generationCompleteMessage())
+            try await connection.waitForReceiveCount(3)
+            #expect(!(await recorder.allEvents).contains(where: {
+                if case .responseCompleted = $0 { true } else { false }
+            }))
+
+            connection.deliver(lateResponseDataMessage())
+            try await connection.waitForReceiveCount(4)
+            connection.deliver(turnCompleteMessage())
+            let completion = await recorder.waitForEvent {
+                $0 == .responseCompleted(
+                    generationID: 36,
+                    responseSequence: 1,
+                    reason: .normal
+                )
+            }
+
+            #expect(completion == .responseCompleted(
+                generationID: 36,
+                responseSequence: 1,
+                reason: .normal
+            ))
+            let responseEvents = await recorder.allEvents.filter {
+                switch $0 {
+                case let .output(output):
+                    output.responseSequence == 1
+                case let .responseCompleted(_, sequence, _):
+                    sequence == 1
+                default:
+                    false
+                }
+            }
+            #expect(responseEvents.last == completion)
+            let outputs = await recorder.outputs.filter { $0.responseSequence == 1 }
+            #expect(outputs.contains {
+                $0.pcm.count == 4 && $0.outputTranscription == .partial("ni hao")
+            })
+            #expect(outputs.last?.outputTranscription == .final("ni hao"))
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
+    @Test func emptyTurnStillCompletesItsFIFOResponse() async throws {
+        try await withServer(.normal) { fake in
+            let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: ScriptedGeminiTransport(connections: [connection])
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 37))
+            try await connection.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 7.0..<7.4,
+                segmentID: 3_701,
+                generationID: 37
+            ))
+
+            connection.deliver(turnCompleteMessage())
+            _ = await recorder.waitForEvent {
+                $0 == .responseCompleted(
+                    generationID: 37,
+                    responseSequence: 1,
+                    reason: .normal
+                )
+            }
+
+            let completions = await recorder.allEvents.filter {
+                if case .responseCompleted = $0 { true } else { false }
+            }
+            #expect(completions == [
+                .responseCompleted(
+                    generationID: 37,
+                    responseSequence: 1,
+                    reason: .normal
+                ),
+            ])
+            #expect((await recorder.outputs).filter {
+                $0.responseSequence == 1
+            }.isEmpty)
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
+    @Test func interruptionFinalizesOutputBeforeInterruptedCompletion() async throws {
+        try await withServer(.normal) { fake in
+            let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: ScriptedGeminiTransport(connections: [connection])
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 38))
+            try await connection.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 8.0..<8.4,
+                segmentID: 3_801,
+                generationID: 38
+            ))
+
+            connection.deliver(interruptedResponseMessage())
+            let completion = await recorder.waitForEvent {
+                $0 == .responseCompleted(
+                    generationID: 38,
+                    responseSequence: 1,
+                    reason: .interrupted
+                )
+            }
+
+            let responseEvents = await recorder.allEvents.filter {
+                switch $0 {
+                case let .output(output):
+                    output.responseSequence == 1
+                case let .responseCompleted(_, sequence, _):
+                    sequence == 1
+                default:
+                    false
+                }
+            }
+            #expect(responseEvents.last == completion)
+            #expect((await recorder.outputs.last)?.outputTranscription == .final("stopped"))
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
     @Test func malformedModelTurnCannotConsumeTheNextFIFOBinding() async throws {
         try await withServer(.normal) { fake in
             let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
@@ -366,10 +516,11 @@ struct GeminiLiveEngineTests {
                 && output.outputTranscription == .final("translated-only")
         })
         try await assertScenario(.silentOutput, expects: { event in
-            guard case let .output(output) = event else { return false }
-            return output.pcm.isEmpty
-                && output.inputTranscription == .unavailable
-                && output.outputTranscription == .unavailable
+            event == .responseCompleted(
+                generationID: 144,
+                responseSequence: 1,
+                reason: .normal
+            )
         })
     }
 
@@ -710,6 +861,28 @@ private func rateLimitMessage() -> Data {
 private func normalOutputMessage() -> Data {
     Data(
         #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAABAA=="}}]},"turnComplete":true}}"#.utf8
+    )
+}
+
+private func generationCompleteMessage() -> Data {
+    Data(
+        #"{"serverContent":{"outputTranscription":{"text":"ni "},"generationComplete":true}}"#.utf8
+    )
+}
+
+private func lateResponseDataMessage() -> Data {
+    Data(
+        #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAABAA=="}}]},"outputTranscription":{"text":"ni hao"}}}"#.utf8
+    )
+}
+
+private func turnCompleteMessage() -> Data {
+    Data(#"{"serverContent":{"turnComplete":true}}"#.utf8)
+}
+
+private func interruptedResponseMessage() -> Data {
+    Data(
+        #"{"serverContent":{"outputTranscription":{"text":"stopped"},"interrupted":true}}"#.utf8
     )
 }
 
