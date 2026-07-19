@@ -117,6 +117,8 @@ public actor ResilientTranslationSession: TranslationEngine {
     private var lifecycle: UInt64 = 0
     private var nextConnectionID: UInt64 = 0
     private var active: ActiveConnection?
+    private var unhealthyConnectionIDs: Set<UInt64> = []
+    private var installingConnectionID: UInt64?
     private var eventTasks: [UInt64: Task<Void, Never>] = [:]
     private var rotationTimerTask: Task<Void, Never>?
     private var recoveryTask: Task<Void, Never>?
@@ -131,9 +133,10 @@ public actor ResilientTranslationSession: TranslationEngine {
     private var latestHandle: StoredResumeHandle?
 
     private var highestResponseSequence: UInt64 = 0
+    private var highestCompletedResponseSequence: UInt64 = 0
     private var receivedEventCount: UInt64 = 0
-    private var currentSequenceOutputs: [TranslationOutput] = []
-    private var pendingOutputs: [UInt64: [TranslationOutput]] = [:]
+    private var currentSequenceEvents: [TranslationEvent] = []
+    private var pendingResponseEvents: [UInt64: [TranslationEvent]] = [:]
 
     private var promotionPending = false
     private var inFlightSends = 0
@@ -190,13 +193,14 @@ public actor ResilientTranslationSession: TranslationEngine {
 
         self.configuration = configuration
         highestResponseSequence = 0
+        highestCompletedResponseSequence = 0
         receivedEventCount = 0
-        currentSequenceOutputs.removeAll(keepingCapacity: true)
-        pendingOutputs.removeAll(keepingCapacity: true)
+        currentSequenceEvents.removeAll(keepingCapacity: true)
+        pendingResponseEvents.removeAll(keepingCapacity: true)
         latestHandle = nil
         coverage = nil
         do {
-            try await install(
+            _ = try await install(
                 candidate,
                 lifecycle: expectedLifecycle,
                 expectedResumeHandle: nil
@@ -296,12 +300,18 @@ public actor ResilientTranslationSession: TranslationEngine {
                 await candidate.engine.close()
                 throw TranslationEngineError.setupRejected
             }
-            try await install(
+            let installedConnectionID = try await install(
                 candidate,
                 lifecycle: expectedLifecycle,
                 expectedResumeHandle: storedHandle
             )
-            await finishRecovery(id: id, generationID: configuration.generationID)
+            guard finishRecovery(
+                id: id,
+                generationID: configuration.generationID,
+                installedConnectionID: installedConnectionID
+            ) else {
+                throw TranslationEngineError.setupRejected
+            }
         } catch {
             await explicitRecoveryFailed(
                 id: id,
@@ -329,6 +339,8 @@ public actor ResilientTranslationSession: TranslationEngine {
         resumePromotionWaiters()
         let closing = active
         active = nil
+        unhealthyConnectionIDs.removeAll(keepingCapacity: true)
+        installingConnectionID = nil
         for task in eventTasks.values { task.cancel() }
         eventTasks.removeAll()
         let generationID = configuration?.generationID
@@ -337,8 +349,9 @@ public actor ResilientTranslationSession: TranslationEngine {
         failureStartedAt = nil
         requestedProtectivePause = false
         emittedOriginalDegradation = false
-        currentSequenceOutputs.removeAll()
-        pendingOutputs.removeAll()
+        currentSequenceEvents.removeAll()
+        pendingResponseEvents.removeAll()
+        highestCompletedResponseSequence = 0
         receivedEventCount = 0
         let drainWaiters = handoffDrainWaiters
         handoffDrainWaiters.removeAll()
@@ -359,7 +372,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         _ candidate: TranslationEngineCandidate,
         lifecycle expectedLifecycle: UInt64,
         expectedResumeHandle: StoredResumeHandle?
-    ) async throws {
+    ) async throws -> UInt64 {
         promotionPending = true
         await waitForSendsToDrain()
         guard lifecycle == expectedLifecycle, configuration != nil else {
@@ -411,7 +424,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         }
 
         let replayFloor = highestResponseSequence
-        let replayOutputsAtFloor = currentSequenceOutputs
+        let replayEventsAtFloor = currentSequenceEvents
 
         let promotionTime = await clock.now
         let rotationDeadline = promotionTime + rotationInterval
@@ -444,9 +457,10 @@ public actor ResilientTranslationSession: TranslationEngine {
             id: nextConnectionID,
             candidate: candidate,
             replayFloor: replayFloor,
-            replayOutputsAtFloor: replayOutputsAtFloor
+            replayEventsAtFloor: replayEventsAtFloor
         )
         active = connection
+        installingConnectionID = old == nil ? nil : connection.id
         startEventTask(for: connection, lifecycle: expectedLifecycle)
         scheduleRotation(
             for: connection.id,
@@ -459,7 +473,20 @@ public actor ResilientTranslationSession: TranslationEngine {
         if let old {
             eventTasks.removeValue(forKey: old.id)?.cancel()
             await old.candidate.engine.close()
+            unhealthyConnectionIDs.remove(old.id)
+            guard
+                lifecycle == expectedLifecycle,
+                configuration != nil,
+                active?.id == connection.id,
+                !unhealthyConnectionIDs.contains(connection.id)
+            else {
+                throw TranslationEngineError.setupRejected
+            }
+            if installingConnectionID == connection.id {
+                installingConnectionID = nil
+            }
         }
+        return connection.id
     }
 
     private func startEventTask(
@@ -529,9 +556,18 @@ public actor ResilientTranslationSession: TranslationEngine {
         switch event {
         case let .output(output):
             receive(
-                output,
+                event,
+                responseSequence: output.responseSequence,
                 replayFloor: active.replayFloor,
-                replayOutputsAtFloor: active.replayOutputsAtFloor
+                replayEventsAtFloor: active.replayEventsAtFloor
+            )
+
+        case let .responseCompleted(_, responseSequence, _):
+            receive(
+                event,
+                responseSequence: responseSequence,
+                replayFloor: active.replayFloor,
+                replayEventsAtFloor: active.replayEventsAtFloor
             )
 
         case let .session(_, sessionEvent):
@@ -553,11 +589,21 @@ public actor ResilientTranslationSession: TranslationEngine {
                 )
                 continuation.yield(event)
             case .goAway:
-                continuation.yield(event)
+                let beganDuringInstallation = installingConnectionID == connectionID
+                unhealthyConnectionIDs.insert(connectionID)
                 await startRecovery(for: .goAway)
+                if beganDuringInstallation, let recoveryID {
+                    await startFailureBudget(
+                        id: recoveryID,
+                        lifecycle: expectedLifecycle,
+                        generationID: configuration.generationID
+                    )
+                }
+                continuation.yield(event)
             case .setupComplete:
                 return
             case .closed:
+                unhealthyConnectionIDs.insert(connectionID)
                 continuation.yield(.fault(
                     generationID: configuration.generationID,
                     .disconnected
@@ -568,54 +614,70 @@ public actor ResilientTranslationSession: TranslationEngine {
             }
 
         case let .fault(_, fault):
-            continuation.yield(event)
             switch fault {
             case .disconnected, .rateLimited, .protocolViolation:
+                unhealthyConnectionIDs.insert(connectionID)
+                continuation.yield(event)
                 await startRecovery(for: .fault)
             case .invalidOutputPCM:
+                continuation.yield(event)
                 break
             }
         }
     }
 
     private func receive(
-        _ output: TranslationOutput,
+        _ event: TranslationEvent,
+        responseSequence sequence: UInt64,
         replayFloor: UInt64,
-        replayOutputsAtFloor: [TranslationOutput]
+        replayEventsAtFloor: [TranslationEvent]
     ) {
-        let sequence = output.responseSequence
+        guard sequence > highestCompletedResponseSequence else { return }
         guard sequence >= replayFloor else { return }
-        if sequence == replayFloor, replayOutputsAtFloor.contains(output) { return }
+        if sequence == replayFloor, replayEventsAtFloor.contains(event) { return }
         if sequence < highestResponseSequence { return }
         if sequence == highestResponseSequence {
-            yieldCurrentSequence(output)
+            yieldCurrentSequence(event)
             return
         }
         guard sequence == highestResponseSequence &+ 1 else {
-            pendingOutputs[sequence, default: []].append(output)
+            pendingResponseEvents[sequence, default: []].append(event)
             return
         }
 
-        currentSequenceOutputs.removeAll(keepingCapacity: true)
-        yieldCurrentSequence(output)
+        currentSequenceEvents.removeAll(keepingCapacity: true)
+        yieldCurrentSequence(event)
         highestResponseSequence = sequence
-        flushPendingOutputs()
+        flushPendingResponseEvents()
     }
 
-    private func flushPendingOutputs() {
-        while let outputs = pendingOutputs.removeValue(
+    private func flushPendingResponseEvents() {
+        while let events = pendingResponseEvents.removeValue(
             forKey: highestResponseSequence &+ 1
         ) {
             highestResponseSequence &+= 1
-            currentSequenceOutputs.removeAll(keepingCapacity: true)
-            for output in outputs { yieldCurrentSequence(output) }
+            currentSequenceEvents.removeAll(keepingCapacity: true)
+            for event in events { yieldCurrentSequence(event) }
         }
     }
 
-    private func yieldCurrentSequence(_ output: TranslationOutput) {
-        guard !currentSequenceOutputs.contains(output) else { return }
-        currentSequenceOutputs.append(output)
-        continuation.yield(.output(output))
+    private func yieldCurrentSequence(_ event: TranslationEvent) {
+        let sequence: UInt64
+        switch event {
+        case let .output(output):
+            sequence = output.responseSequence
+        case let .responseCompleted(_, responseSequence, _):
+            sequence = responseSequence
+        default:
+            return
+        }
+        guard sequence > highestCompletedResponseSequence else { return }
+        guard !currentSequenceEvents.contains(event) else { return }
+        currentSequenceEvents.append(event)
+        continuation.yield(event)
+        if case .responseCompleted = event {
+            highestCompletedResponseSequence = sequence
+        }
     }
 
     private func eventStreamEnded(
@@ -627,6 +689,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             let configuration,
             active?.id == connectionID
         else { return }
+        unhealthyConnectionIDs.insert(connectionID)
         continuation.yield(.fault(
             generationID: configuration.generationID,
             .disconnected
@@ -778,12 +841,18 @@ public actor ResilientTranslationSession: TranslationEngine {
                     await candidate.engine.close()
                     throw ResilientSessionInternalError.resumeHandleUnavailable
                 }
-                try await install(
+                let installedConnectionID = try await install(
                     candidate,
                     lifecycle: expectedLifecycle,
                     expectedResumeHandle: handle
                 )
-                await finishRecovery(id: id, generationID: generationID)
+                guard finishRecovery(
+                    id: id,
+                    generationID: generationID,
+                    installedConnectionID: installedConnectionID
+                ) else {
+                    throw TranslationEngineError.setupRejected
+                }
                 return
             } catch is CancellationError {
                 return
@@ -815,8 +884,17 @@ public actor ResilientTranslationSession: TranslationEngine {
         }
     }
 
-    private func finishRecovery(id: UInt64, generationID: UInt64) async {
-        guard recoveryID == id else { return }
+    private func finishRecovery(
+        id: UInt64,
+        generationID: UInt64,
+        installedConnectionID: UInt64
+    ) -> Bool {
+        guard
+            recoveryID == id,
+            active?.id == installedConnectionID,
+            installingConnectionID != installedConnectionID,
+            !unhealthyConnectionIDs.contains(installedConnectionID)
+        else { return false }
         recoveryID = nil
         recoveryReason = nil
         recoveryTask = nil
@@ -829,6 +907,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             generationID: generationID,
             .recovery(.reconnected)
         ))
+        return true
     }
 
     private func startFailureBudget(
@@ -1053,7 +1132,7 @@ private struct ActiveConnection: Sendable {
     let id: UInt64
     let candidate: TranslationEngineCandidate
     let replayFloor: UInt64
-    let replayOutputsAtFloor: [TranslationOutput]
+    let replayEventsAtFloor: [TranslationEvent]
 }
 
 private struct StoredResumeHandle: Equatable, Sendable {
