@@ -36,6 +36,9 @@ public actor GeminiLiveEngine: TranslationEngine {
     private var completedSegmentIDs: Set<UInt64> = []
     private var segmentChunkCounts: [UInt64: Int] = [:]
     private var responseSequence: UInt64 = 0
+    private var emittedEventCount: UInt64 = 0
+    private var handoffFrozen = false
+    private var handoffWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         endpoint: URL = GeminiLiveEngine.productionEndpoint,
@@ -112,6 +115,7 @@ public actor GeminiLiveEngine: TranslationEngine {
             completedSegmentIDs = checkpoint.completedSegmentIDs
             segmentChunkCounts = checkpoint.segmentChunkCounts
             responseSequence = max(checkpoint.responseSequence, sequence)
+            emittedEventCount = checkpoint.emittedEventCount &+ emittedEventCount
         } else {
             responseSequence = max(responseSequence, sequence)
         }
@@ -119,16 +123,20 @@ public actor GeminiLiveEngine: TranslationEngine {
     }
 
     fileprivate func freezeForHandoff() -> GeminiSessionCheckpoint {
-        connectionEpoch &+= 1
-        receiveTask?.cancel()
-        receiveTask = nil
+        handoffFrozen = true
         return GeminiSessionCheckpoint(
             pendingBindings: pendingBindings,
             activeTurn: activeTurn,
             completedSegmentIDs: completedSegmentIDs,
             segmentChunkCounts: segmentChunkCounts,
-            responseSequence: responseSequence
+            responseSequence: responseSequence,
+            emittedEventCount: emittedEventCount
         )
+    }
+
+    fileprivate func resumeAfterCancelledHandoff() {
+        handoffFrozen = false
+        resumeHandoffWaiters()
     }
 
     public func sendAudio(_ chunk: TranslationInput) async throws {
@@ -194,7 +202,7 @@ public actor GeminiLiveEngine: TranslationEngine {
 
     public func close() async {
         if let configuration {
-            continuation.yield(.session(
+            emit(.session(
                 generationID: configuration.generationID,
                 .closed
             ))
@@ -216,6 +224,7 @@ public actor GeminiLiveEngine: TranslationEngine {
         let epoch = connectionEpoch
         if resetSessionState {
             responseSequence = 0
+            emittedEventCount = 0
         }
 
         let token = try await tokens.issue()
@@ -237,18 +246,26 @@ public actor GeminiLiveEngine: TranslationEngine {
         connection = candidate
 
         do {
-            try await candidate.send(try GeminiMessageCodec.setup(handle: resumptionHandle))
-            guard isCurrent(candidate, epoch: epoch) else {
-                throw TranslationEngineError.setupRejected
+            try await withTaskCancellationHandler {
+                try await candidate.send(try GeminiMessageCodec.setup(handle: resumptionHandle))
+                guard isCurrent(candidate, epoch: epoch) else {
+                    throw TranslationEngineError.setupRejected
+                }
+                try await waitForSetupComplete(
+                    connection: candidate,
+                    epoch: epoch,
+                    generationID: generationID
+                )
+            } onCancel: {
+                candidate.close()
             }
-            try await waitForSetupComplete(
-                connection: candidate,
-                epoch: epoch,
-                generationID: generationID
-            )
         } catch {
             if epoch == connectionEpoch {
-                closeConnection(discardSessionState: false)
+                if Task.isCancelled {
+                    connection = nil
+                } else {
+                    closeConnection(discardSessionState: false)
+                }
             }
             throw error
         }
@@ -256,7 +273,7 @@ public actor GeminiLiveEngine: TranslationEngine {
         guard isCurrent(candidate, epoch: epoch) else {
             throw TranslationEngineError.setupRejected
         }
-        continuation.yield(.session(generationID: generationID, .setupComplete))
+        emit(.session(generationID: generationID, .setupComplete))
         if startReceiving {
             startReceiveLoop(
                 connection: candidate,
@@ -313,7 +330,7 @@ public actor GeminiLiveEngine: TranslationEngine {
                 guard isCurrent(connection, epoch: epoch) else {
                     throw TranslationEngineError.setupRejected
                 }
-                continuation.yield(.session(
+                emit(.session(
                     generationID: generationID,
                     .resumableHandle(update.newHandle)
                 ))
@@ -336,6 +353,7 @@ public actor GeminiLiveEngine: TranslationEngine {
         do {
             while !Task.isCancelled {
                 let data = try await connection.receive()
+                await waitWhileHandoffFrozen()
                 guard isCurrent(connection, epoch: epoch) else { return }
                 do {
                     try handleServerMessage(
@@ -344,7 +362,7 @@ public actor GeminiLiveEngine: TranslationEngine {
                         generationID: generationID
                     )
                 } catch {
-                    continuation.yield(.fault(
+                    emit(.fault(
                         generationID: generationID,
                         .protocolViolation
                     ))
@@ -354,7 +372,7 @@ public actor GeminiLiveEngine: TranslationEngine {
             return
         } catch {
             guard isCurrent(connection, epoch: epoch) else { return }
-            continuation.yield(.fault(generationID: generationID, .disconnected))
+            emit(.fault(generationID: generationID, .disconnected))
         }
     }
 
@@ -367,13 +385,13 @@ public actor GeminiLiveEngine: TranslationEngine {
         let message = try GeminiMessageCodec.decodeServer(data)
 
         if let error = message.error {
-            continuation.yield(.fault(
+            emit(.fault(
                 generationID: generationID,
                 error.code == 429 ? .rateLimited : .protocolViolation
             ))
         }
         if message.goAway != nil {
-            continuation.yield(.session(
+            emit(.session(
                 generationID: generationID,
                 .goAway(timeLeft: duration(from: message.goAway?.timeLeft))
             ))
@@ -381,17 +399,22 @@ public actor GeminiLiveEngine: TranslationEngine {
         if let update = message.sessionResumptionUpdate,
            update.resumable,
            !update.newHandle.isEmpty {
-            continuation.yield(.session(
+            emit(.session(
                 generationID: generationID,
                 .resumableHandle(update.newHandle)
             ))
         }
         if message.setupComplete != nil {
-            continuation.yield(.session(generationID: generationID, .setupComplete))
+            emit(.session(generationID: generationID, .setupComplete))
         }
         if let content = message.serverContent {
             handleServerContent(content, generationID: generationID)
         }
+    }
+
+    private func emit(_ event: TranslationEvent) {
+        emittedEventCount &+= 1
+        continuation.yield(event)
     }
 
     private func handleServerContent(
@@ -405,7 +428,7 @@ public actor GeminiLiveEngine: TranslationEngine {
                 inlineData.mimeType == Self.outputMIMEType,
                 let decoded = Data(base64Encoded: inlineData.data)
             else {
-                continuation.yield(.fault(
+                emit(.fault(
                     generationID: generationID,
                     .protocolViolation
                 ))
@@ -414,7 +437,7 @@ public actor GeminiLiveEngine: TranslationEngine {
             pcm.append(decoded)
         }
         guard pcm.count.isMultiple(of: MemoryLayout<Int16>.size) else {
-            continuation.yield(.fault(
+            emit(.fault(
                 generationID: generationID,
                 .invalidOutputPCM(byteCount: pcm.count)
             ))
@@ -426,7 +449,7 @@ public actor GeminiLiveEngine: TranslationEngine {
             turn = activeTurn
         } else {
             guard !pendingBindings.isEmpty else {
-                continuation.yield(.fault(
+                emit(.fault(
                     generationID: generationID,
                     .protocolViolation
                 ))
@@ -461,7 +484,7 @@ public actor GeminiLiveEngine: TranslationEngine {
             turn.outputTranscription = finalized(turn.outputTranscription)
         }
 
-        continuation.yield(.output(TranslationOutput(
+        emit(.output(TranslationOutput(
             generationID: turn.binding.generationID,
             sourceSegmentID: turn.binding.segmentID,
             sourceMediaRange: turn.binding.mediaRange,
@@ -562,7 +585,21 @@ public actor GeminiLiveEngine: TranslationEngine {
             && ObjectIdentifier(connection) == ObjectIdentifier(candidate)
     }
 
+    private func waitWhileHandoffFrozen() async {
+        while handoffFrozen, !Task.isCancelled {
+            await withCheckedContinuation { handoffWaiters.append($0) }
+        }
+    }
+
+    private func resumeHandoffWaiters() {
+        let waiters = handoffWaiters
+        handoffWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
     private func closeConnection(discardSessionState: Bool = true) {
+        handoffFrozen = false
+        resumeHandoffWaiters()
         receiveTask?.cancel()
         receiveTask = nil
         connection?.close()
@@ -621,21 +658,85 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
             startReceiving: false
         )
         let predecessor = promotedEngines[request.sessionID]?.engine
-        let restoresCheckpoint = request.resumeHandle != nil
-        return TranslationEngineCandidate(engine: engine) { [weak self] sequence in
-            let checkpoint = restoresCheckpoint
-                ? await predecessor?.freezeForHandoff()
-                : nil
-            await engine.prepareForPromotion(
-                afterResponseSequence: sequence,
-                restoring: restoresCheckpoint ? checkpoint : nil
-            )
-            await self?.recordPromotion(engine, sessionID: request.sessionID)
-        }
+        let promotion = GeminiCandidatePromotion(
+            candidate: engine,
+            predecessor: predecessor,
+            factory: self,
+            sessionID: request.sessionID,
+            restoresCheckpoint: request.resumeHandle != nil
+        )
+        return TranslationEngineCandidate(
+            engine: engine,
+            prepareForPromotion: { sequence in
+                await promotion.prepare(afterResponseSequence: sequence)
+            },
+            commitPromotion: {
+                await promotion.commit()
+            },
+            cancelPromotion: {
+                await promotion.cancel()
+            }
+        )
     }
 
-    private func recordPromotion(_ engine: GeminiLiveEngine, sessionID: UUID) {
+    fileprivate func recordPromotion(_ engine: GeminiLiveEngine, sessionID: UUID) {
         promotedEngines[sessionID] = WeakGeminiLiveEngine(engine)
+    }
+}
+
+private actor GeminiCandidatePromotion {
+    private let candidate: GeminiLiveEngine
+    private let predecessor: GeminiLiveEngine?
+    private weak var factory: GeminiLiveEngineFactory?
+    private let sessionID: UUID
+    private let restoresCheckpoint: Bool
+    private var checkpoint: GeminiSessionCheckpoint?
+    private var replayFloor: UInt64 = 0
+    private var completed = false
+
+    init(
+        candidate: GeminiLiveEngine,
+        predecessor: GeminiLiveEngine?,
+        factory: GeminiLiveEngineFactory,
+        sessionID: UUID,
+        restoresCheckpoint: Bool
+    ) {
+        self.candidate = candidate
+        self.predecessor = predecessor
+        self.factory = factory
+        self.sessionID = sessionID
+        self.restoresCheckpoint = restoresCheckpoint
+    }
+
+    func prepare(afterResponseSequence sequence: UInt64) async -> TranslationHandoffWatermark {
+        replayFloor = sequence
+        checkpoint = restoresCheckpoint
+            ? await predecessor?.freezeForHandoff()
+            : nil
+        return TranslationHandoffWatermark(
+            responseSequence: max(checkpoint?.responseSequence ?? sequence, sequence),
+            emittedEventCount: checkpoint?.emittedEventCount
+        )
+    }
+
+    func commit() async {
+        guard !completed else { return }
+        completed = true
+        await candidate.prepareForPromotion(
+            afterResponseSequence: replayFloor,
+            restoring: restoresCheckpoint ? checkpoint : nil
+        )
+        await factory?.recordPromotion(candidate, sessionID: sessionID)
+        checkpoint = nil
+    }
+
+    func cancel() async {
+        guard !completed else { return }
+        completed = true
+        if checkpoint != nil {
+            await predecessor?.resumeAfterCancelledHandoff()
+        }
+        checkpoint = nil
     }
 }
 
@@ -709,4 +810,5 @@ private struct GeminiSessionCheckpoint: Sendable {
     let completedSegmentIDs: Set<UInt64>
     let segmentChunkCounts: [UInt64: Int]
     let responseSequence: UInt64
+    let emittedEventCount: UInt64
 }
