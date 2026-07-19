@@ -21,6 +21,15 @@ struct ResilientSessionTests {
         ])
     }
 
+    @Test func handoffWatermarkRequiresAnAbsoluteEmittedEventCount() {
+        let watermark = TranslationHandoffWatermark(
+            responseSequence: 4,
+            emittedEventCount: 9
+        )
+        let emittedEventCount: UInt64 = watermark.emittedEventCount
+        #expect(emittedEventCount == 9)
+    }
+
     @Test func proactiveRotationIsMakeBeforeBreakAndDropsReplayAndOldConnectionEvents() async throws {
         let clock = TestSessionClock()
         let old = ScriptedTranslationEngine()
@@ -324,6 +333,210 @@ struct ResilientSessionTests {
         collector.cancel()
     }
 
+    @Test func promotionWaitsForWatermarkEndingHandleBeforeFinalValidation() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let staleCandidate = ScriptedTranslationEngine()
+        let handleClockGate = AsyncGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(
+                    staleCandidate,
+                    promotionAction: {
+                        await clock.gateNextNowRead(with: handleClockGate)
+                        await old.emit(.session(
+                            generationID: 46,
+                            .resumableHandle("new-watermark-handle")
+                        ))
+                        try? await clock.waitForBlockedNowReadCount(1)
+                    }
+                ),
+            ]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 46))
+        await old.emit(.session(generationID: 46, .resumableHandle("old-watermark-handle")))
+        try await recorder.waitForEvent(.session(
+            generationID: 46,
+            .resumableHandle("old-watermark-handle")
+        ))
+
+        let resuming = Task { try await session.resume(handle: "old-watermark-handle") }
+        try await factory.waitForPreparedCount(2)
+        await handleClockGate.open()
+        await #expect(throws: TranslationEngineError.setupRejected) {
+            try await resuming.value
+        }
+        #expect(await factory.promotedCount == 1)
+        #expect(await old.closeCount == 0)
+        #expect(await staleCandidate.closeCount == 1)
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func promotionHasNoSecondPostDrainClockWindowForHandleExpiryOrSupersession() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let promotionGate = AsyncGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(candidate, promotion: promotionGate),
+            ]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 42))
+        await old.emit(.session(generationID: 42, .resumableHandle("deadline-window")))
+        try await recorder.waitForEvent(.session(
+            generationID: 42,
+            .resumableHandle("deadline-window")
+        ))
+
+        let resuming = Task { try await session.resume(handle: "deadline-window") }
+        try await promotionGate.waitForWaiterCount(1)
+        let readsBeforePostDrain = await clock.nowReadCount
+        await promotionGate.open()
+        try await old.waitForCloseCount(1)
+
+        #expect(await clock.nowReadCount == readsBeforePostDrain + 1)
+        try await resuming.value
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func failedExplicitResumeContinuesConcurrentFaultRecovery() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let replacement = ScriptedTranslationEngine()
+        let manualSetupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .failure(.setup, setup: manualSetupGate),
+                .candidate(replacement),
+            ]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 43))
+        await old.emit(.session(generationID: 43, .resumableHandle("manual-outage")))
+        try await recorder.waitForEvent(.session(
+            generationID: 43,
+            .resumableHandle("manual-outage")
+        ))
+
+        let manualResume = Task { try await session.resume(handle: "manual-outage") }
+        try await factory.waitForRequestCount(2)
+        await old.emit(.fault(generationID: 43, .disconnected))
+        try await recorder.waitForEvent(.fault(generationID: 43, .disconnected))
+        try await clock.waitForSleep(until: .seconds(15))
+        await manualSetupGate.open()
+        await #expect(throws: ScriptedFailure.setup) {
+            try await manualResume.value
+        }
+
+        try await factory.waitForRequestCount(3)
+        try await old.waitForCloseCount(1)
+        try await recorder.waitForEvent(.session(
+            generationID: 43,
+            .recovery(.reconnected)
+        ))
+        #expect(!(await clock.registeredDeadlines).contains(.seconds(15)))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func failedExplicitResumeContinuesConcurrentGoAwayRecovery() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let replacement = ScriptedTranslationEngine()
+        let manualSetupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .failure(.setup, setup: manualSetupGate),
+                .candidate(replacement),
+            ]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 47))
+        await old.emit(.session(generationID: 47, .resumableHandle("manual-go-away")))
+        try await recorder.waitForEvent(.session(
+            generationID: 47,
+            .resumableHandle("manual-go-away")
+        ))
+
+        let manualResume = Task { try await session.resume(handle: "manual-go-away") }
+        try await factory.waitForRequestCount(2)
+        await old.emit(try goAwayFixture(generationID: 47))
+        try await recorder.waitForEvent(try goAwayFixture(generationID: 47))
+        await manualSetupGate.open()
+        await #expect(throws: ScriptedFailure.setup) {
+            try await manualResume.value
+        }
+
+        try await factory.waitForRequestCount(3)
+        try await old.waitForCloseCount(1)
+        try await recorder.waitForEvent(.session(
+            generationID: 47,
+            .recovery(.reconnected)
+        ))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func failedExplicitResumePreservesConcurrentFaultBudgetUntilDegradation() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let manualSetupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .failure(.setup, setup: manualSetupGate),
+            ] + Array(repeating: .failure(.setup), count: 8)
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 44))
+        await old.emit(.session(generationID: 44, .resumableHandle("manual-degrade")))
+        try await recorder.waitForEvent(.session(
+            generationID: 44,
+            .resumableHandle("manual-degrade")
+        ))
+
+        let manualResume = Task { try await session.resume(handle: "manual-degrade") }
+        try await factory.waitForRequestCount(2)
+        await old.emit(.fault(generationID: 44, .rateLimited))
+        try await recorder.waitForEvent(.fault(generationID: 44, .rateLimited))
+        try await clock.waitForSleep(until: .seconds(15))
+        await manualSetupGate.open()
+        await #expect(throws: ScriptedFailure.setup) {
+            try await manualResume.value
+        }
+        try await factory.waitForRequestCount(3)
+        await clock.advance(to: .seconds(15))
+
+        try await recorder.waitForEvent(originalDegradationEvent(generationID: 44))
+        #expect(await factory.requestCount >= 3)
+        await session.close()
+        collector.cancel()
+    }
+
     @Test func automaticRecoverySelectsNewHandlePublishedDuringClockRead() async throws {
         let clock = TestSessionClock()
         let old = ScriptedTranslationEngine()
@@ -598,7 +811,6 @@ struct ResilientSessionTests {
                 .candidate(
                     candidate,
                     handoffWatermark: 2,
-                    handoffEventCount: 3,
                     promotionAction: {
                     await old.emit(.output(output(sequence: 2, generationID: 33)))
                     await old.emit(.output(output(sequence: 1, generationID: 33)))
@@ -651,7 +863,6 @@ struct ResilientSessionTests {
                 .candidate(
                     candidate,
                     handoffWatermark: 1,
-                    handoffEventCount: 3,
                     promotionAction: {
                         await old.emit(.output(first))
                         await old.emit(.output(second))
@@ -1225,11 +1436,13 @@ private actor TestSessionClock: ResilientSessionClock {
     private var waiters: [ClockWaiter] = []
     private var registrationWaiters: [ClockRegistrationWaiter] = []
     private var nextNowGate: AsyncGate?
+    private var nowReads = 0
     private var blockedNowReads = 0
     private var blockedNowReadWaiters: [CountWaiter] = []
 
     var now: Duration {
         get async {
+            nowReads += 1
             if let gate = nextNowGate {
                 nextNowGate = nil
                 blockedNowReads += 1
@@ -1242,6 +1455,7 @@ private actor TestSessionClock: ResilientSessionClock {
         }
     }
     var registeredDeadlines: [Duration] { waiters.map(\.deadline) }
+    var nowReadCount: Int { nowReads }
     var blockedNowReadCount: Int { blockedNowReads }
 
     func sleep(until deadline: Duration) async throws {
@@ -1435,6 +1649,7 @@ private actor ScriptedEngineFactory: TranslationEngineFactory {
     private var times: [Duration] = []
     private var preparations = 0
     private var promotions = 0
+    private var promotedEngines: [UUID: ScriptedTranslationEngine] = [:]
     private var requestWaiters: [CountWaiter] = []
     private var preparationWaiters: [CountWaiter] = []
     private var promotionWaiters: [CountWaiter] = []
@@ -1470,19 +1685,23 @@ private actor ScriptedEngineFactory: TranslationEngineFactory {
         }
         switch plan.result {
         case let .success(engine):
+            await engine.configureGeneration(request.configuration.generationID)
+            let predecessor = promotedEngines[request.sessionID]
             return TranslationEngineCandidate(
                 engine: engine,
                 prepareForPromotion: { [weak self] sequence in
                     await plan.promotionAction?()
                     await plan.promotion?.wait()
+                    let predecessorEventCount = await predecessor?.emittedEventCount ?? 0
+                    await engine.restoreEmittedEventCount(predecessorEventCount)
                     await self?.didPrepare()
                     return TranslationHandoffWatermark(
                         responseSequence: plan.handoffWatermark ?? sequence,
-                        emittedEventCount: plan.handoffEventCount
+                        emittedEventCount: predecessorEventCount
                     )
                 },
                 commitPromotion: { [weak self] in
-                    await self?.didPromote()
+                    await self?.didPromote(engine, sessionID: request.sessionID)
                 }
             )
         case let .failure(error):
@@ -1510,7 +1729,8 @@ private actor ScriptedEngineFactory: TranslationEngineFactory {
         resumeReadyWaiters(&preparationWaiters, count: preparations)
     }
 
-    private func didPromote() {
+    private func didPromote(_ engine: ScriptedTranslationEngine, sessionID: UUID) {
+        promotedEngines[sessionID] = engine
         promotions += 1
         resumeReadyWaiters(&promotionWaiters, count: promotions)
     }
@@ -1527,7 +1747,6 @@ private struct CandidatePlan: @unchecked Sendable {
     let setup: CancellationGate?
     let promotion: AsyncGate?
     let handoffWatermark: UInt64?
-    let handoffEventCount: UInt64?
     let promotionAction: (@Sendable () async -> Void)?
 
     static func candidate(
@@ -1535,7 +1754,6 @@ private struct CandidatePlan: @unchecked Sendable {
         setup: CancellationGate? = nil,
         promotion: AsyncGate? = nil,
         handoffWatermark: UInt64? = nil,
-        handoffEventCount: UInt64? = nil,
         promotionAction: (@Sendable () async -> Void)? = nil
     ) -> CandidatePlan {
         CandidatePlan(
@@ -1543,18 +1761,19 @@ private struct CandidatePlan: @unchecked Sendable {
             setup: setup,
             promotion: promotion,
             handoffWatermark: handoffWatermark,
-            handoffEventCount: handoffEventCount,
             promotionAction: promotionAction
         )
     }
 
-    static func failure(_ error: ScriptedFailure) -> CandidatePlan {
+    static func failure(
+        _ error: ScriptedFailure,
+        setup: CancellationGate? = nil
+    ) -> CandidatePlan {
         CandidatePlan(
             result: .failure(error),
-            setup: nil,
+            setup: setup,
             promotion: nil,
             handoffWatermark: nil,
-            handoffEventCount: nil,
             promotionAction: nil
         )
     }
@@ -1580,6 +1799,8 @@ private actor ScriptedTranslationEngine: TranslationEngine {
     private var closes = 0
     private var inputs: [TranslationInput] = []
     private var endStreams = 0
+    private var emittedEvents: UInt64 = 0
+    private var configuredGenerationID: UInt64?
     private var holdsEvents = false
     private var heldEvents: [TranslationEvent] = []
     private let endStreamGate: AsyncGate?
@@ -1614,6 +1835,15 @@ private actor ScriptedTranslationEngine: TranslationEngine {
     var closeCount: Int { closes }
     var sentInputs: [TranslationInput] { inputs }
     var endStreamCount: Int { endStreams }
+    var emittedEventCount: UInt64 { emittedEvents }
+
+    func configureGeneration(_ generationID: UInt64) {
+        configuredGenerationID = generationID
+    }
+
+    func restoreEmittedEventCount(_ predecessorEventCount: UInt64) {
+        emittedEvents &+= predecessorEventCount
+    }
 
     func waitForCloseCount(_ count: Int) async throws {
         guard closes < count else { return }
@@ -1626,6 +1856,9 @@ private actor ScriptedTranslationEngine: TranslationEngine {
     }
 
     func emit(_ event: TranslationEvent) {
+        if event.generationID == configuredGenerationID {
+            emittedEvents &+= 1
+        }
         if holdsEvents {
             heldEvents.append(event)
         } else {
