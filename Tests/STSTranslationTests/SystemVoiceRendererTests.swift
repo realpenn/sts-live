@@ -154,22 +154,64 @@ import Testing
     @Test func cancellationAtStartBarrierStopsOnlyAfterStartReturns() async {
         let driver = BarrierSpeechDriver()
         let scheduler = ManualSpeechTimeoutScheduler()
+        let completion = CompletionProbe()
         let session = SpeechSynthesisSession(
             driver: driver,
             timeoutScheduler: scheduler,
             timeout: .seconds(5)
         )
         let task = Task { try await session.synthesize(request()) }
+        let observer = Task {
+            _ = try? await task.value
+            await completion.markCompleted()
+        }
         await driver.waitUntilStartEntered()
 
         task.cancel()
+        let completedBeforeRelease = await completion.waitForCompletion()
+        #expect(completedBeforeRelease)
         #expect(await driver.stopCount == 0)
         await driver.releaseStart()
+        await driver.waitUntilStopped()
 
         await #expect(throws: CancellationError.self) { try await task.value }
+        await observer.value
         #expect(await driver.startCount == 1)
         #expect(await driver.stopCount == 1)
         #expect(await !driver.stoppedBeforeStartReturned)
+        #expect(await driver.startTaskWasCancelled)
+    }
+
+    @Test func timeoutAtBlockedStartCompletesCallerBeforeCleanupRelease() async {
+        let driver = BarrierSpeechDriver()
+        let scheduler = ManualSpeechTimeoutScheduler()
+        let completion = CompletionProbe()
+        let session = SpeechSynthesisSession(
+            driver: driver,
+            timeoutScheduler: scheduler,
+            timeout: .seconds(5)
+        )
+        let task = Task { try await session.synthesize(request()) }
+        let observer = Task {
+            _ = try? await task.value
+            await completion.markCompleted()
+        }
+        await driver.waitUntilStartEntered()
+
+        scheduler.fire()
+        let completedBeforeRelease = await completion.waitForCompletion()
+        #expect(completedBeforeRelease)
+        #expect(await driver.stopCount == 0)
+        await driver.releaseStart()
+        await driver.waitUntilStopped()
+
+        await #expect(throws: SystemVoiceRendererError.synthesisTimedOut) {
+            try await task.value
+        }
+        await observer.value
+        #expect(await driver.stopCount == 1)
+        #expect(await !driver.stoppedBeforeStartReturned)
+        #expect(await driver.startTaskWasCancelled)
     }
 
     @Test func rendererAcceptsOnlyFinalChineseTranscript() async throws {
@@ -239,9 +281,11 @@ private actor BarrierSpeechDriver: SpeechSynthesisDriver {
     private var returned = false
     private var enteredWaiters = [CheckedContinuation<Void, Never>]()
     private var releaseContinuation: CheckedContinuation<Void, Never>?
+    private var stopWaiters = [CheckedContinuation<Void, Never>]()
     private(set) var startCount = 0
     private(set) var stopCount = 0
     private(set) var stoppedBeforeStartReturned = false
+    private(set) var startTaskWasCancelled = false
 
     func start(
         _ request: SpeechSynthesisRequest,
@@ -253,12 +297,16 @@ private actor BarrierSpeechDriver: SpeechSynthesisDriver {
         enteredWaiters.removeAll()
         waiters.forEach { $0.resume() }
         await withCheckedContinuation { releaseContinuation = $0 }
+        startTaskWasCancelled = Task.isCancelled
         returned = true
     }
 
     func stop() async {
         stopCount += 1
         stoppedBeforeStartReturned = !returned
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     func waitUntilStartEntered() async {
@@ -269,6 +317,27 @@ private actor BarrierSpeechDriver: SpeechSynthesisDriver {
     func releaseStart() {
         releaseContinuation?.resume()
         releaseContinuation = nil
+    }
+
+    func waitUntilStopped() async {
+        if stopCount > 0 { return }
+        await withCheckedContinuation { stopWaiters.append($0) }
+    }
+}
+
+private actor CompletionProbe {
+    private var completed = false
+
+    func markCompleted() {
+        completed = true
+    }
+
+    func waitForCompletion(maxYields: Int = 1_000) async -> Bool {
+        for _ in 0..<maxYields {
+            if completed { return true }
+            await Task.yield()
+        }
+        return completed
     }
 }
 
