@@ -1,6 +1,6 @@
 import Foundation
 import STSFakeGemini
-import STSTranslation
+@testable import STSTranslation
 import Testing
 
 @Suite("GeminiLiveEngineTests", .serialized, .timeLimit(.minutes(1)))
@@ -8,7 +8,12 @@ struct GeminiLiveEngineTests {
     @Test func sendsLockedSetupBeforeExactRealtimeAudio() async throws {
         try await withServer(.normal) { fake in
             let engine = GeminiLiveEngine(endpoint: fake.endpoint, tokens: fake.tokenBroker())
+            var iterator = engine.events().makeAsyncIterator()
             try await engine.open(.japaneseToSimplifiedChinese(generationID: 8))
+            let setupEvent = try await nextEvent(from: &iterator) {
+                if case .session(_, .setupComplete) = $0 { true } else { false }
+            }
+            #expect(setupEvent.generationID == 8)
 
             let setup = try #require(await fake.setupObservation())
             #expect(setup.requestPath == GeminiLiveEngine.productionEndpoint.path)
@@ -35,6 +40,10 @@ struct GeminiLiveEngineTests {
             #expect(chunk.mimeType == "audio/pcm;rate=16000")
             #expect(!chunk.arrivedBeforeSetupComplete)
             await engine.close()
+            let closeEvent = try await nextEvent(from: &iterator) {
+                if case .session(_, .closed) = $0 { true } else { false }
+            }
+            #expect(closeEvent.generationID == 8)
         }
     }
 
@@ -114,20 +123,65 @@ struct GeminiLiveEngineTests {
             let first = try await nextOutput(from: &iterator)
             let second = try await nextOutput(from: &iterator)
             let third = try await nextOutput(from: &iterator)
+            let fourth = try await nextOutput(from: &iterator)
             #expect(first.sourceSegmentID == 3_401)
             #expect(first.sourceMediaRange == 4.0..<5.0)
             #expect(first.responseSequence == 1)
             #expect(first.pcm.isEmpty)
-            #expect(first.outputTranscription == .partial("wire-translation"))
+            #expect(first.outputTranscription == .partial("ni "))
             #expect(second.sourceSegmentID == 3_401)
             #expect(second.responseSequence == 1)
             #expect(second.pcm.count == 4)
-            #expect(second.outputTranscription == .partial("wire-translation"))
+            #expect(second.outputTranscription == .partial("ni hao"))
             #expect(third.sourceSegmentID == 3_401)
             #expect(third.responseSequence == 1)
-            #expect(third.inputTranscription == .final("wire-source"))
-            #expect(third.outputTranscription == .final("wire-translation"))
+            #expect(third.inputTranscription == .partial("kon"))
+            #expect(third.outputTranscription == .partial("ni hao"))
+            #expect(fourth.sourceSegmentID == 3_401)
+            #expect(fourth.responseSequence == 1)
+            #expect(fourth.inputTranscription == .final("konnichiwa"))
+            #expect(fourth.outputTranscription == .final("ni hao"))
             await engine.close()
+        }
+    }
+
+    @Test func malformedModelTurnCannotConsumeTheNextFIFOBinding() async throws {
+        try await withServer(.normal) { fake in
+            let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: ScriptedGeminiTransport(connections: [connection])
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 35))
+            try await connection.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 5.0..<5.4,
+                segmentID: 3_501,
+                generationID: 35
+            ))
+            try await engine.sendAudio(.silence(
+                mediaRange: 6.0..<6.4,
+                segmentID: 3_502,
+                generationID: 35
+            ))
+
+            connection.deliver(corruptNonfinalOutputMessage())
+            connection.deliver(normalOutputMessage())
+            connection.deliver(normalOutputMessage())
+            try await Task.sleep(for: .milliseconds(30))
+
+            let events = await recorder.allEvents
+            #expect(events.contains {
+                $0 == .fault(generationID: 35, .protocolViolation)
+            })
+            let outputs = await recorder.outputs
+            #expect(outputs.map(\.sourceSegmentID) == [3_501, 3_502])
+            #expect(outputs.map(\.responseSequence) == [1, 2])
+            await engine.close()
+            collector.cancel()
         }
     }
 
@@ -191,24 +245,105 @@ struct GeminiLiveEngineTests {
         }
     }
 
+    @Test func staleSetupReceiveCannotPublishHandleOrCompleteOldGeneration() async throws {
+        try await withServer(.normal) { fake in
+            let old = ScriptedGeminiConnection()
+            let current = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let transport = ScriptedGeminiTransport(connections: [old, current])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: transport
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+
+            let staleOpen = Task {
+                try await engine.open(.japaneseToSimplifiedChinese(generationID: 301))
+            }
+            try await old.waitForReceiveCount(1)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 302))
+            old.deliver(staleSetupMessage(handle: "obsolete-handle"))
+            await #expect(throws: TranslationEngineError.setupRejected) {
+                try await staleOpen.value
+            }
+            try await Task.sleep(for: .milliseconds(20))
+
+            let events = await recorder.allEvents
+            #expect(!events.contains { $0.generationID == 301 })
+            #expect(events.contains {
+                $0 == .session(generationID: 302, .setupComplete)
+            })
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
+    @Test func injectedOldEpochReceiveIsDiscardedAfterGenerationChanges() async throws {
+        try await withServer(.normal) { fake in
+            let old = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let current = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let transport = ScriptedGeminiTransport(connections: [old, current])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: transport
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 401))
+            try await old.waitForReceiveCount(2)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 402))
+            try await current.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 40.0..<40.5,
+                segmentID: 40_201,
+                generationID: 402
+            ))
+
+            old.deliver(goAwayMessage())
+            current.deliver(rateLimitMessage())
+            current.deliver(normalOutputMessage())
+            try await Task.sleep(for: .milliseconds(20))
+
+            let events = await recorder.allEvents
+            #expect(events.filter { $0.generationID == 401 } == [
+                .session(generationID: 401, .setupComplete),
+            ])
+            #expect(events.contains {
+                $0 == .fault(generationID: 402, .rateLimited)
+            })
+            #expect(events.contains {
+                guard case let .output(output) = $0 else { return false }
+                return output.generationID == 402 && output.sourceSegmentID == 40_201
+            })
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
     @Test func surfacesDelayDisconnectRateLimitAndGoAwayEvents() async throws {
         try await assertScenario(.delay, expects: { event in
             if case .output = event { true } else { false }
         })
         try await assertScenario(.disconnect, expects: { event in
-            event == .fault(.disconnected)
+            event == .fault(generationID: 144, .disconnected)
         })
         try await assertScenario(.rateLimit, expects: { event in
-            event == .fault(.rateLimited)
+            event == .fault(generationID: 144, .rateLimited)
         })
         try await assertScenario(.goAway, expects: { event in
-            event == .session(.goAway(timeLeft: .seconds(1)))
+            event == .session(
+                generationID: 144,
+                .goAway(timeLeft: .seconds(1))
+            )
         })
     }
 
     @Test func validatesOutputPCMAndSupportsTranscriptionOnlyAndSilentTurns() async throws {
         try await assertScenario(.invalidPCM, expects: { event in
-            event == .fault(.invalidOutputPCM(byteCount: 3))
+            event == .fault(generationID: 144, .invalidOutputPCM(byteCount: 3))
         })
         try await assertScenario(.transcriptionOnly, expects: { event in
             guard case let .output(output) = event else { return false }
@@ -235,11 +370,14 @@ struct GeminiLiveEngineTests {
                 generationID: 145
             ))
             let event = try await nextEvent(from: &iterator) {
-                if case .session(.resumableHandle) = $0 { return true }
-                if case .session(.goAway) = $0 { return true }
+                if case .session(_, .resumableHandle) = $0 { return true }
+                if case .session(_, .goAway) = $0 { return true }
                 return false
             }
-            #expect(event == .session(.goAway(timeLeft: .seconds(1))))
+            #expect(event == .session(
+                generationID: 145,
+                .goAway(timeLeft: .seconds(1))
+            ))
             await engine.close()
         }
     }
@@ -250,9 +388,12 @@ struct GeminiLiveEngineTests {
             var iterator = engine.events().makeAsyncIterator()
             try await engine.open(.japaneseToSimplifiedChinese(generationID: 89))
             let handleEvent = try await nextEvent(from: &iterator) {
-                if case .session(.resumableHandle) = $0 { true } else { false }
+                if case .session(_, .resumableHandle) = $0 { true } else { false }
             }
-            #expect(handleEvent == .session(.resumableHandle("resume-handle")))
+            #expect(handleEvent == .session(
+                generationID: 89,
+                .resumableHandle("resume-handle")
+            ))
 
             try await engine.sendAudio(.silence(
                 mediaRange: 8.0..<8.4,
@@ -334,6 +475,7 @@ private func withServer<Result>(
 private enum TestError: Error {
     case streamEnded
     case unexpectedEvent
+    case timeout
 }
 
 private actor TranslationEventRecorder {
@@ -346,7 +488,143 @@ private actor TranslationEventRecorder {
         }
     }
 
+    var allEvents: [TranslationEvent] { events }
+
     func append(_ event: TranslationEvent) {
         events.append(event)
     }
+}
+
+private func record(
+    _ stream: AsyncThrowingStream<TranslationEvent, Error>,
+    into recorder: TranslationEventRecorder
+) -> Task<Void, Never> {
+    Task {
+        do {
+            for try await event in stream {
+                await recorder.append(event)
+            }
+        } catch {}
+    }
+}
+
+private final class ScriptedGeminiTransport: GeminiLiveTransport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var connections: [ScriptedGeminiConnection]
+
+    init(connections: [ScriptedGeminiConnection]) {
+        self.connections = connections
+    }
+
+    func connect(request: URLRequest) async throws -> any GeminiLiveConnection {
+        nextConnection()
+    }
+
+    private func nextConnection() -> ScriptedGeminiConnection {
+        lock.lock()
+        defer { lock.unlock() }
+        return connections.removeFirst()
+    }
+}
+
+private final class ScriptedGeminiConnection: GeminiLiveConnection, @unchecked Sendable {
+    private let lock = NSLock()
+    private var messages: [Data]
+    private var waiters: [CheckedContinuation<Data, Error>] = []
+    private var receiveCount = 0
+
+    init(initialMessages: [Data] = []) {
+        messages = initialMessages
+    }
+
+    func send(_ data: Data) async throws {}
+
+    func receive() async throws -> Data {
+        if let message = beginReceive() {
+            return message
+        }
+        return try await withCheckedThrowingContinuation(register)
+    }
+
+    private func beginReceive() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        receiveCount += 1
+        if !messages.isEmpty {
+            return messages.removeFirst()
+        }
+        return nil
+    }
+
+    private func register(_ continuation: CheckedContinuation<Data, Error>) {
+        lock.lock()
+        if !messages.isEmpty {
+            let message = messages.removeFirst()
+            lock.unlock()
+            continuation.resume(returning: message)
+        } else {
+            waiters.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    func close() {}
+
+    func deliver(_ data: Data) {
+        lock.lock()
+        if !waiters.isEmpty {
+            let waiter = waiters.removeFirst()
+            lock.unlock()
+            waiter.resume(returning: data)
+        } else {
+            messages.append(data)
+            lock.unlock()
+        }
+    }
+
+    func waitForReceiveCount(_ count: Int) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while true {
+            if currentReceiveCount() >= count { return }
+            guard clock.now < deadline else { throw TestError.timeout }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    private func currentReceiveCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return receiveCount
+    }
+}
+
+private func setupCompleteMessage() -> Data {
+    Data(#"{"setupComplete":{}}"#.utf8)
+}
+
+private func staleSetupMessage(handle: String) -> Data {
+    Data(
+        #"{"setupComplete":{},"sessionResumptionUpdate":{"newHandle":"\#(handle)","resumable":true}}"#.utf8
+    )
+}
+
+private func goAwayMessage() -> Data {
+    Data(#"{"goAway":{"timeLeft":"1s"}}"#.utf8)
+}
+
+private func rateLimitMessage() -> Data {
+    Data(#"{"error":{"code":429}}"#.utf8)
+}
+
+private func normalOutputMessage() -> Data {
+    Data(
+        #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAABAA=="}}]},"turnComplete":true}}"#.utf8
+    )
+}
+
+private func corruptNonfinalOutputMessage() -> Data {
+    Data(
+        #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/wav","data":"AAABAA=="}}]},"turnComplete":false}}"#.utf8
+    )
 }
