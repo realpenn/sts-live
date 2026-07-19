@@ -25,6 +25,7 @@ let package = Package(
         .library(name: "STSAudio", targets: ["STSAudio"]),
         .library(name: "STSSecurity", targets: ["STSSecurity"]),
         .library(name: "STSService", targets: ["STSService"]),
+        .library(name: "STSTranslation", targets: ["STSTranslation"]),
         .executable(name: "sts-live-sidecar", targets: ["STSLiveSidecar"]),
         .executable(name: "sts-fake-sidecar", targets: ["STSFakeSidecar"]),
         .executable(name: "sts-model-bench", targets: ["STSModelBench"]),
@@ -85,6 +86,20 @@ let package = Package(
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
                 .product(name: "NIOPosix", package: "swift-nio"),
+            ]
+        ),
+        .target(
+            name: "STSTranslation",
+            dependencies: ["STSSecurity"]
+        ),
+        .target(
+            name: "STSFakeGemini",
+            dependencies: [
+                "STSSecurity",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOWebSocket", package: "swift-nio"),
             ]
         ),
         .executableTarget(
@@ -159,6 +174,15 @@ let package = Package(
             name: "STSSecurityTests",
             dependencies: [
                 "STSSecurity",
+                .product(name: "Testing", package: "swift-testing"),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "STSTranslationTests",
+            dependencies: [
+                "STSFakeGemini",
+                "STSTranslation",
                 .product(name: "Testing", package: "swift-testing"),
             ],
             linkerSettings: testLinkerSettings
