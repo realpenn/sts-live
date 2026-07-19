@@ -48,7 +48,18 @@ struct EphemeralTokenBrokerTests {
         #expect(readTestSecret(token.value) == "ephemeral-session-token")
         #expect(!String(describing: token).contains("ephemeral-session-token"))
         #expect(!String(describing: request).contains("unit-test-api-key"))
-        #expect(json["fieldMask"] == nil)
+        let fieldMask = try #require(json["fieldMask"] as? String)
+        #expect(fieldMask == [
+            "model",
+            "generationConfig.responseModalities",
+            "generationConfig.translationConfig",
+            "inputAudioTranscription",
+            "outputAudioTranscription",
+        ].joined(separator: ","))
+        #expect(!fieldMask.contains("sessionResumption"))
+        #expect(!fieldMask.contains("contextWindowCompression"))
+        #expect(setup["sessionResumption"] == nil)
+        #expect(setup["contextWindowCompression"] == nil)
 
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

@@ -199,6 +199,13 @@ public struct EphemeralTokenBroker: Sendable {
             uses: 1,
             expireTime: formatter.string(from: expiresAt),
             newSessionExpireTime: formatter.string(from: newSessionsExpireAt),
+            fieldMask: [
+                "model",
+                "generationConfig.responseModalities",
+                "generationConfig.translationConfig",
+                "inputAudioTranscription",
+                "outputAudioTranscription",
+            ].joined(separator: ","),
             bidiGenerateContentSetup: .init(
                 model: Self.model,
                 generationConfig: .init(
@@ -220,6 +227,7 @@ private struct CreateTokenRequest: Encodable {
     let uses: Int
     let expireTime: String
     let newSessionExpireTime: String
+    let fieldMask: String
     let bidiGenerateContentSetup: BidiGenerateContentSetup
 }
 
