@@ -130,16 +130,22 @@ import Testing
         #expect(controller.handle(response(1)) == [.handleTranslationFailure(
             reason: .invalidPCMByteCount(3)
         )])
-        _ = controller.handle(.outputTranscription(
-            generationID: 1,
-            responseSequence: 2,
-            state: .final("中文"),
-            at: .zero
-        ))
         #expect(controller.handle(.pcm(
             generationID: 1,
             responseSequence: 2,
             pcm: malformedPCM()
+        )) == [])
+        #expect(controller.handle(.outputTranscription(
+            generationID: 1,
+            responseSequence: 2,
+            state: .partial("中文"),
+            at: .zero
+        )) == [])
+        #expect(controller.handle(.outputTranscription(
+            generationID: 1,
+            responseSequence: 2,
+            state: .final("中文"),
+            at: .zero
         )) == [.noChange])
         #expect(controller.mode == .stable)
         #expect(controller.pendingMode == .characterized)

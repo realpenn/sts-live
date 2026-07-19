@@ -296,7 +296,7 @@ final class SpeechSynthesisSession: @unchecked Sendable {
         var cancelTimeout: (@Sendable () -> Void)?
         var completed = false
         var startPhase = StartPhase.pending
-        var deferredResult: Result<AudioSamples, any Error>?
+        var launchTask: Task<Void, Never>?
         var stopAfterStart = false
         var stopRequested = false
     }
@@ -346,7 +346,18 @@ final class SpeechSynthesisSession: @unchecked Sendable {
                     return
                 }
 
-                Task { [weak self] in await self?.launch(request) }
+                let launchTask = Task { [weak self] in
+                    guard let self else { return }
+                    await self.launch(request)
+                }
+                let cancelLaunchImmediately = lock.withLock {
+                    if state.completed { return true }
+                    if state.startPhase != .returned {
+                        state.launchTask = launchTask
+                    }
+                    return false
+                }
+                if cancelLaunchImmediately { launchTask.cancel() }
             }
         } onCancel: {
             finishCancellation()
@@ -392,15 +403,19 @@ final class SpeechSynthesisSession: @unchecked Sendable {
         let continuation: CheckedContinuation<AudioSamples, any Error>?
         let cancelTimeout: (@Sendable () -> Void)?
         let shouldStop: Bool
-        (continuation, cancelTimeout, shouldStop) = lock.withLock {
-            guard !state.completed else { return (nil, nil, false) }
+        let launchTask: Task<Void, Never>?
+        (continuation, cancelTimeout, shouldStop, launchTask) = lock.withLock {
+            guard !state.completed else { return (nil, nil, false, nil) }
             state.completed = true
             let cancelTimeout = state.cancelTimeout
             state.cancelTimeout = nil
+            let launchTask = stopDriver ? state.launchTask : nil
+            if stopDriver { state.launchTask = nil }
             if state.startPhase == .authorized {
-                state.deferredResult = result
                 state.stopAfterStart = stopDriver
-                return (nil, cancelTimeout, false)
+                let continuation = state.continuation
+                state.continuation = nil
+                return (continuation, cancelTimeout, false, launchTask)
             }
             let shouldStop = stopDriver
                 && state.startPhase == .returned
@@ -408,9 +423,10 @@ final class SpeechSynthesisSession: @unchecked Sendable {
             state.stopRequested = state.stopRequested || shouldStop
             let continuation = state.continuation
             state.continuation = nil
-            return (continuation, cancelTimeout, shouldStop)
+            return (continuation, cancelTimeout, shouldStop, launchTask)
         }
         cancelTimeout?()
+        launchTask?.cancel()
         resume(continuation, with: result, afterStopping: shouldStop)
     }
 
@@ -424,14 +440,12 @@ final class SpeechSynthesisSession: @unchecked Sendable {
                 return (nil, nil, nil, false)
             }
             state.startPhase = .returned
+            state.launchTask = nil
 
-            if state.completed, let deferred = state.deferredResult {
-                state.deferredResult = nil
+            if state.completed {
                 let shouldStop = state.stopAfterStart && !state.stopRequested
                 state.stopRequested = state.stopRequested || shouldStop
-                let continuation = state.continuation
-                state.continuation = nil
-                return (continuation, deferred, nil, shouldStop)
+                return (nil, nil, nil, shouldStop)
             }
             guard let error else { return (nil, nil, nil, false) }
             state.completed = true
@@ -444,6 +458,10 @@ final class SpeechSynthesisSession: @unchecked Sendable {
             return (continuation, .failure(error), cancelTimeout, shouldStop)
         }
         cancelTimeout?()
+        if shouldStop, result == nil {
+            Task { [driver] in await driver.stop() }
+            return
+        }
         guard let result else { return }
         resume(continuation, with: result, afterStopping: shouldStop)
     }
