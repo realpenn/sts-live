@@ -27,6 +27,7 @@ public enum VoiceModeStateReason: Equatable, Sendable {
     case objectiveAudioFailure(AudioHealthFailure)
     case translationFailure(AudioHealthFailure)
     case transcriptionUnavailable
+    case transcriptionRestored
 }
 
 public enum VoiceModeTransition: Equatable, Sendable {
@@ -144,9 +145,21 @@ public final class VoiceModeController: @unchecked Sendable {
         outputEnabled: Bool
     ) -> VoiceModeTransition {
         lock.withLock {
+            let wereAvailable = state.transcriptionsAvailable
             state.inputTranscriptionEnabled = inputEnabled
             state.outputTranscriptionEnabled = outputEnabled
-            guard !state.transcriptionsAvailable else {
+            if state.transcriptionsAvailable {
+                if !wereAvailable {
+                    state.statusReason = .transcriptionRestored
+                    if let pending = state.pending,
+                       pending.reason == .transcriptionUnavailable {
+                        state.pending = nil
+                        return .cancelled(
+                            mode: pending.mode,
+                            reason: .transcriptionRestored
+                        )
+                    }
+                }
                 return .unchanged(mode: state.mode)
             }
             state.statusReason = .transcriptionUnavailable
@@ -155,6 +168,9 @@ public final class VoiceModeController: @unchecked Sendable {
                 return .cancelled(mode: .stable, reason: .transcriptionUnavailable)
             }
             if state.mode == .stable {
+                if state.pending?.reason == .userRequested {
+                    return .unchanged(mode: state.mode)
+                }
                 state.pending = (.characterized, .transcriptionUnavailable)
                 return .queued(
                     mode: .characterized,

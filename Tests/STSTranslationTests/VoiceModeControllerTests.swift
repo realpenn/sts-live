@@ -68,11 +68,45 @@ import Testing
         #expect(controller.cacheVoiceMode == .geminiNative)
     }
 
+    @Test func restoringTranscriptionCancelsOnlySystemCharacterizedFallback() {
+        let controller = VoiceModeController(transcriptionEnabled: true)
+        _ = controller.select(.stable, isDialogueGap: true)
+        _ = controller.updateTranscriptionSettings(inputEnabled: false, outputEnabled: true)
+
+        #expect(controller.updateTranscriptionSettings(
+            inputEnabled: true,
+            outputEnabled: true
+        ) == .cancelled(mode: .characterized, reason: .transcriptionRestored))
+        #expect(controller.pendingMode == nil)
+        #expect(controller.mode == .stable)
+        #expect(controller.statusReason == .transcriptionRestored)
+
+        _ = controller.select(.characterized)
+        _ = controller.updateTranscriptionSettings(inputEnabled: false, outputEnabled: true)
+        #expect(controller.updateTranscriptionSettings(
+            inputEnabled: true,
+            outputEnabled: true
+        ) == .unchanged(mode: .stable))
+        #expect(controller.pendingMode == .characterized)
+        #expect(controller.statusReason == .transcriptionRestored)
+    }
+
     @Test func automaticFallbackConsumesRawObservationsOnlyFromCharacterized() {
         let controller = VoiceModeController(transcriptionEnabled: true)
 
+        #expect(controller.handle(.generationStarted(
+            generationID: 1,
+            firstResponseSequence: 1
+        )) == [])
+
         #expect(controller.handle(response(1)) == [])
         #expect(controller.handle(response(2)) == [])
+        _ = controller.handle(.outputTranscription(
+            generationID: 1,
+            responseSequence: 3,
+            state: .final("中文"),
+            at: .seconds(3)
+        ))
         #expect(controller.handle(response(3)) == [
             .switchedToStableVoice(reason: .threeResponsesWithoutAudio),
         ])
@@ -86,12 +120,16 @@ import Testing
         _ = controller.select(.stable, isDialogueGap: true)
         _ = controller.select(.characterized)
 
+        _ = controller.handle(.generationStarted(generationID: 1, firstResponseSequence: 1))
+
         #expect(controller.handle(.pcm(
             generationID: 1,
             responseSequence: 1,
-            bytes: Data(repeating: 0, count: 3),
-            at: .zero
-        )) == [.handleTranslationFailure(reason: .invalidPCMByteCount(3))])
+            pcm: malformedPCM()
+        )) == [])
+        #expect(controller.handle(response(1)) == [.handleTranslationFailure(
+            reason: .invalidPCMByteCount(3)
+        )])
         _ = controller.handle(.outputTranscription(
             generationID: 1,
             responseSequence: 2,
@@ -101,8 +139,7 @@ import Testing
         #expect(controller.handle(.pcm(
             generationID: 1,
             responseSequence: 2,
-            bytes: Data(repeating: 0, count: 3),
-            at: .zero
+            pcm: malformedPCM()
         )) == [.noChange])
         #expect(controller.mode == .stable)
         #expect(controller.pendingMode == .characterized)
@@ -114,11 +151,16 @@ import Testing
             outputTranscriptionEnabled: true
         )
 
+        _ = controller.handle(.generationStarted(generationID: 1, firstResponseSequence: 1))
+        _ = controller.handle(.pcm(
+            generationID: 1,
+            responseSequence: 1,
+            pcm: malformedPCM()
+        ))
+
         #expect(controller.handle(.responseCompleted(
             generationID: 1,
             responseSequence: 1,
-            outputTranscription: .final("中文"),
-            pcm: Data(repeating: 0, count: 3),
             at: .zero
         )) == [.handleTranslationFailure(reason: .invalidPCMByteCount(3))])
         #expect(controller.mode == .characterized)
@@ -138,8 +180,16 @@ private func response(_ sequence: UInt64) -> AudioHealthObservation {
     .responseCompleted(
         generationID: 1,
         responseSequence: sequence,
-        outputTranscription: .final("中文"),
-        pcm: Data(),
         at: .seconds(Int64(sequence))
+    )
+}
+
+private func malformedPCM() -> PCMObservation {
+    PCMObservation(
+        bytes: Data(repeating: 0, count: 3),
+        sampleRate: 24_000,
+        channelCount: 1,
+        bitsPerSample: 16,
+        at: .zero
     )
 }
