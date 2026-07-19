@@ -90,7 +90,7 @@ let package = Package(
         ),
         .target(
             name: "STSTranslation",
-            dependencies: ["STSSecurity"]
+            dependencies: ["STSCore", "STSSecurity"]
         ),
         .target(
             name: "STSFakeGemini",
@@ -181,7 +181,9 @@ let package = Package(
         .testTarget(
             name: "STSTranslationTests",
             dependencies: [
+                "STSCore",
                 "STSFakeGemini",
+                "STSSecurity",
                 "STSTranslation",
                 .product(name: "Testing", package: "swift-testing"),
             ],

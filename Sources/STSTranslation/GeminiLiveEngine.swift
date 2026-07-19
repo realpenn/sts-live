@@ -73,9 +73,22 @@ public actor GeminiLiveEngine: TranslationEngine {
     }
 
     public func open(_ configuration: TranslationConfiguration) async throws {
+        try await openConfigured(
+            configuration,
+            resumeHandle: nil,
+            startReceiving: true
+        )
+    }
+
+    func openConfigured(
+        _ configuration: TranslationConfiguration,
+        resumeHandle: String?,
+        startReceiving: Bool
+    ) async throws {
         guard
             configuration.sourceLanguageCode == "ja",
-            configuration.targetLanguageCode == "zh-Hans"
+            configuration.targetLanguageCode == "zh-Hans",
+            resumeHandle?.isEmpty != true
         else {
             throw TranslationEngineError.invalidConfiguration
         }
@@ -83,8 +96,38 @@ public actor GeminiLiveEngine: TranslationEngine {
         self.configuration = configuration
         try await connect(
             generationID: configuration.generationID,
-            resumptionHandle: nil,
-            resetSessionState: true
+            resumptionHandle: resumeHandle,
+            resetSessionState: true,
+            startReceiving: startReceiving
+        )
+    }
+
+    fileprivate func prepareForPromotion(
+        afterResponseSequence sequence: UInt64,
+        restoring checkpoint: GeminiSessionCheckpoint?
+    ) {
+        if let checkpoint {
+            pendingBindings = checkpoint.pendingBindings
+            activeTurn = checkpoint.activeTurn
+            completedSegmentIDs = checkpoint.completedSegmentIDs
+            segmentChunkCounts = checkpoint.segmentChunkCounts
+            responseSequence = max(checkpoint.responseSequence, sequence)
+        } else {
+            responseSequence = max(responseSequence, sequence)
+        }
+        startReceivingAfterCandidateSetup()
+    }
+
+    fileprivate func freezeForHandoff() -> GeminiSessionCheckpoint {
+        connectionEpoch &+= 1
+        receiveTask?.cancel()
+        receiveTask = nil
+        return GeminiSessionCheckpoint(
+            pendingBindings: pendingBindings,
+            activeTurn: activeTurn,
+            completedSegmentIDs: completedSegmentIDs,
+            segmentChunkCounts: segmentChunkCounts,
+            responseSequence: responseSequence
         )
     }
 
@@ -144,7 +187,8 @@ public actor GeminiLiveEngine: TranslationEngine {
         try await connect(
             generationID: configuration.generationID,
             resumptionHandle: handle,
-            resetSessionState: false
+            resetSessionState: false,
+            startReceiving: true
         )
     }
 
@@ -164,7 +208,8 @@ public actor GeminiLiveEngine: TranslationEngine {
     private func connect(
         generationID: UInt64,
         resumptionHandle: String?,
-        resetSessionState: Bool
+        resetSessionState: Bool,
+        startReceiving: Bool
     ) async throws {
         closeConnection(discardSessionState: resetSessionState)
         connectionEpoch &+= 1
@@ -212,9 +257,36 @@ public actor GeminiLiveEngine: TranslationEngine {
             throw TranslationEngineError.setupRejected
         }
         continuation.yield(.session(generationID: generationID, .setupComplete))
+        if startReceiving {
+            startReceiveLoop(
+                connection: candidate,
+                epoch: epoch,
+                generationID: generationID
+            )
+        }
+    }
+
+    private func startReceivingAfterCandidateSetup() {
+        guard
+            receiveTask == nil,
+            let connection,
+            let configuration
+        else { return }
+        startReceiveLoop(
+            connection: connection,
+            epoch: connectionEpoch,
+            generationID: configuration.generationID
+        )
+    }
+
+    private func startReceiveLoop(
+        connection: any GeminiLiveConnection,
+        epoch: UInt64,
+        generationID: UInt64
+    ) {
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(
-                connection: candidate,
+                connection: connection,
                 epoch: epoch,
                 generationID: generationID
             )
@@ -504,6 +576,77 @@ public actor GeminiLiveEngine: TranslationEngine {
     }
 }
 
+public actor GeminiLiveEngineFactory: TranslationEngineFactory {
+    private let endpoint: URL
+    private let tokens: EphemeralTokenBroker
+    private let transport: (any GeminiLiveTransport)?
+    private var promotedEngines: [UUID: WeakGeminiLiveEngine] = [:]
+
+    public init(
+        endpoint: URL = GeminiLiveEngine.productionEndpoint,
+        tokens: EphemeralTokenBroker = EphemeralTokenBroker()
+    ) {
+        self.endpoint = endpoint
+        self.tokens = tokens
+        transport = nil
+    }
+
+    init(
+        endpoint: URL,
+        tokens: EphemeralTokenBroker,
+        transport: any GeminiLiveTransport
+    ) {
+        self.endpoint = endpoint
+        self.tokens = tokens
+        self.transport = transport
+    }
+
+    public func makeCandidate(
+        _ request: TranslationEngineCandidateRequest
+    ) async throws -> TranslationEngineCandidate {
+        promotedEngines = promotedEngines.filter { $0.value.engine != nil }
+        let engine: GeminiLiveEngine
+        if let transport {
+            engine = GeminiLiveEngine(
+                endpoint: endpoint,
+                tokens: tokens,
+                transport: transport
+            )
+        } else {
+            engine = GeminiLiveEngine(endpoint: endpoint, tokens: tokens)
+        }
+        try await engine.openConfigured(
+            request.configuration,
+            resumeHandle: request.resumeHandle,
+            startReceiving: false
+        )
+        let predecessor = promotedEngines[request.sessionID]?.engine
+        let restoresCheckpoint = request.resumeHandle != nil
+        return TranslationEngineCandidate(engine: engine) { [weak self] sequence in
+            let checkpoint = restoresCheckpoint
+                ? await predecessor?.freezeForHandoff()
+                : nil
+            await engine.prepareForPromotion(
+                afterResponseSequence: sequence,
+                restoring: restoresCheckpoint ? checkpoint : nil
+            )
+            await self?.recordPromotion(engine, sessionID: request.sessionID)
+        }
+    }
+
+    private func recordPromotion(_ engine: GeminiLiveEngine, sessionID: UUID) {
+        promotedEngines[sessionID] = WeakGeminiLiveEngine(engine)
+    }
+}
+
+private final class WeakGeminiLiveEngine: @unchecked Sendable {
+    weak var engine: GeminiLiveEngine?
+
+    init(_ engine: GeminiLiveEngine) {
+        self.engine = engine
+    }
+}
+
 private struct URLSessionGeminiLiveTransport: GeminiLiveTransport {
     func connect(request: URLRequest) async throws -> any GeminiLiveConnection {
         let configuration = URLSessionConfiguration.ephemeral
@@ -558,4 +701,12 @@ private struct ActiveTurn: Sendable {
     let responseSequence: UInt64
     var inputTranscription: TranscriptionState
     var outputTranscription: TranscriptionState
+}
+
+private struct GeminiSessionCheckpoint: Sendable {
+    let pendingBindings: [SourceBinding]
+    let activeTurn: ActiveTurn?
+    let completedSegmentIDs: Set<UInt64>
+    let segmentChunkCounts: [UInt64: Int]
+    let responseSequence: UInt64
 }
