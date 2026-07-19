@@ -285,10 +285,19 @@ private struct ContinuousSpeechTimeoutScheduler: SpeechTimeoutScheduling {
 }
 
 final class SpeechSynthesisSession: @unchecked Sendable {
+    private enum StartPhase: Equatable {
+        case pending
+        case authorized
+        case returned
+    }
+
     private struct State {
         var continuation: CheckedContinuation<AudioSamples, any Error>?
         var cancelTimeout: (@Sendable () -> Void)?
         var completed = false
+        var startPhase = StartPhase.pending
+        var deferredResult: Result<AudioSamples, any Error>?
+        var stopAfterStart = false
         var stopRequested = false
     }
 
@@ -322,65 +331,62 @@ final class SpeechSynthesisSession: @unchecked Sendable {
                     return
                 }
                 let cancelTimeout = timeoutScheduler.schedule(after: timeout) { [weak self] in
-                    self?.finish(.failure(.synthesisTimedOut), stopDriver: true)
+                    self?.finish(
+                        .failure(SystemVoiceRendererError.synthesisTimedOut),
+                        stopDriver: true
+                    )
                 }
                 let cancelImmediately = lock.withLock {
                     if state.completed { return true }
                     state.cancelTimeout = cancelTimeout
                     return false
                 }
-                if cancelImmediately { cancelTimeout() }
-
-                Task { [driver] in
-                    do {
-                        try await driver.start(request) { [weak self] event in
-                            self?.receive(event)
-                        }
-                    } catch let error as SystemVoiceRendererError {
-                        self.finish(.failure(error), stopDriver: true)
-                    } catch {
-                        self.finish(
-                            .failure(.synthesisFailed(error.localizedDescription)),
-                            stopDriver: true
-                        )
-                    }
+                if cancelImmediately {
+                    cancelTimeout()
+                    return
                 }
+
+                Task { [weak self] in await self?.launch(request) }
             }
         } onCancel: {
             finishCancellation()
         }
     }
 
-    private func receive(_ event: SpeechSynthesisEvent) {
-        guard let result = collector.receive(event) else { return }
-        finish(result, stopDriver: result.failure != nil)
+    private func launch(_ request: SpeechSynthesisRequest) async {
+        let authorized = lock.withLock {
+            guard !state.completed, state.startPhase == .pending else { return false }
+            state.startPhase = .authorized
+            return true
+        }
+        guard authorized else { return }
+
+        do {
+            try await driver.start(request) { [weak self] event in
+                self?.receive(event)
+            }
+            startReturned(error: nil)
+        } catch let error as SystemVoiceRendererError {
+            startReturned(error: error)
+        } catch {
+            startReturned(error: .synthesisFailed(error.localizedDescription))
+        }
     }
 
-    private func finishCancellation() {
-        let continuation: CheckedContinuation<AudioSamples, any Error>?
-        let cancelTimeout: (@Sendable () -> Void)?
-        let shouldStop: Bool
-        (continuation, cancelTimeout, shouldStop) = lock.withLock {
-            guard !state.completed else { return (nil, nil, false) }
-            state.completed = true
-            let shouldStop = !state.stopRequested
-            state.stopRequested = true
-            let continuation = state.continuation
-            state.continuation = nil
-            let cancelTimeout = state.cancelTimeout
-            state.cancelTimeout = nil
-            return (continuation, cancelTimeout, shouldStop)
-        }
-        cancelTimeout?()
-        resume(
-            continuation,
-            with: .failure(CancellationError()),
-            afterStopping: shouldStop
+    private func receive(_ event: SpeechSynthesisEvent) {
+        guard let result = collector.receive(event) else { return }
+        finish(
+            result.mapError { $0 as any Error },
+            stopDriver: result.failure != nil
         )
     }
 
+    private func finishCancellation() {
+        finish(.failure(CancellationError()), stopDriver: true)
+    }
+
     private func finish(
-        _ result: Result<AudioSamples, SystemVoiceRendererError>,
+        _ result: Result<AudioSamples, any Error>,
         stopDriver: Bool
     ) {
         let continuation: CheckedContinuation<AudioSamples, any Error>?
@@ -389,16 +395,57 @@ final class SpeechSynthesisSession: @unchecked Sendable {
         (continuation, cancelTimeout, shouldStop) = lock.withLock {
             guard !state.completed else { return (nil, nil, false) }
             state.completed = true
-            let shouldStop = stopDriver && !state.stopRequested
-            state.stopRequested = state.stopRequested || stopDriver
+            let cancelTimeout = state.cancelTimeout
+            state.cancelTimeout = nil
+            if state.startPhase == .authorized {
+                state.deferredResult = result
+                state.stopAfterStart = stopDriver
+                return (nil, cancelTimeout, false)
+            }
+            let shouldStop = stopDriver
+                && state.startPhase == .returned
+                && !state.stopRequested
+            state.stopRequested = state.stopRequested || shouldStop
+            let continuation = state.continuation
+            state.continuation = nil
+            return (continuation, cancelTimeout, shouldStop)
+        }
+        cancelTimeout?()
+        resume(continuation, with: result, afterStopping: shouldStop)
+    }
+
+    private func startReturned(error: SystemVoiceRendererError?) {
+        let continuation: CheckedContinuation<AudioSamples, any Error>?
+        let result: Result<AudioSamples, any Error>?
+        let cancelTimeout: (@Sendable () -> Void)?
+        let shouldStop: Bool
+        (continuation, result, cancelTimeout, shouldStop) = lock.withLock {
+            guard state.startPhase == .authorized else {
+                return (nil, nil, nil, false)
+            }
+            state.startPhase = .returned
+
+            if state.completed, let deferred = state.deferredResult {
+                state.deferredResult = nil
+                let shouldStop = state.stopAfterStart && !state.stopRequested
+                state.stopRequested = state.stopRequested || shouldStop
+                let continuation = state.continuation
+                state.continuation = nil
+                return (continuation, deferred, nil, shouldStop)
+            }
+            guard let error else { return (nil, nil, nil, false) }
+            state.completed = true
             let continuation = state.continuation
             state.continuation = nil
             let cancelTimeout = state.cancelTimeout
             state.cancelTimeout = nil
-            return (continuation, cancelTimeout, shouldStop)
+            let shouldStop = !state.stopRequested
+            state.stopRequested = true
+            return (continuation, .failure(error), cancelTimeout, shouldStop)
         }
         cancelTimeout?()
-        resume(continuation, with: result.mapError { $0 as any Error }, afterStopping: shouldStop)
+        guard let result else { return }
+        resume(continuation, with: result, afterStopping: shouldStop)
     }
 
     private func resume(

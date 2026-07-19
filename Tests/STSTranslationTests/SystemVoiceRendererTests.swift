@@ -117,6 +117,61 @@ import Testing
         #expect(await driver.stopCount == 1)
     }
 
+    @Test func synchronousTimeoutPreventsDriverStart() async {
+        let driver = ScriptedSpeechDriver()
+        let session = SpeechSynthesisSession(
+            driver: driver,
+            timeoutScheduler: ImmediateSpeechTimeoutScheduler(),
+            timeout: .zero
+        )
+
+        await #expect(throws: SystemVoiceRendererError.synthesisTimedOut) {
+            try await session.synthesize(request())
+        }
+        #expect(await driver.startCount == 0)
+        #expect(await driver.stopCount == 0)
+    }
+
+    @Test func cancellationBeforeLaunchAuthorizationDoesNotStartOrStopDriver() async {
+        let driver = ScriptedSpeechDriver()
+        let scheduler = ManualSpeechTimeoutScheduler()
+        let session = SpeechSynthesisSession(
+            driver: driver,
+            timeoutScheduler: scheduler,
+            timeout: .seconds(5)
+        )
+        let task = Task {
+            await Task.yield()
+            return try await session.synthesize(request())
+        }
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(await driver.startCount == 0)
+        #expect(await driver.stopCount == 0)
+    }
+
+    @Test func cancellationAtStartBarrierStopsOnlyAfterStartReturns() async {
+        let driver = BarrierSpeechDriver()
+        let scheduler = ManualSpeechTimeoutScheduler()
+        let session = SpeechSynthesisSession(
+            driver: driver,
+            timeoutScheduler: scheduler,
+            timeout: .seconds(5)
+        )
+        let task = Task { try await session.synthesize(request()) }
+        await driver.waitUntilStartEntered()
+
+        task.cancel()
+        #expect(await driver.stopCount == 0)
+        await driver.releaseStart()
+
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(await driver.startCount == 1)
+        #expect(await driver.stopCount == 1)
+        #expect(await !driver.stoppedBeforeStartReturned)
+    }
+
     @Test func rendererAcceptsOnlyFinalChineseTranscript() async throws {
         let backend = RecordingSpeechBackend()
         let renderer = SystemVoiceRenderer(backend: backend)
@@ -156,11 +211,13 @@ private actor ScriptedSpeechDriver: SpeechSynthesisDriver {
     private var started = false
     private var waiters = [CheckedContinuation<Void, Never>]()
     private(set) var stopCount = 0
+    private(set) var startCount = 0
 
     func start(
         _ request: SpeechSynthesisRequest,
         onEvent: @escaping @Sendable (SpeechSynthesisEvent) -> Void
     ) async throws {
+        startCount += 1
         started = true
         let current = waiters
         waiters.removeAll()
@@ -174,6 +231,44 @@ private actor ScriptedSpeechDriver: SpeechSynthesisDriver {
     func waitUntilStarted() async {
         if started { return }
         await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private actor BarrierSpeechDriver: SpeechSynthesisDriver {
+    private var entered = false
+    private var returned = false
+    private var enteredWaiters = [CheckedContinuation<Void, Never>]()
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+    private(set) var stoppedBeforeStartReturned = false
+
+    func start(
+        _ request: SpeechSynthesisRequest,
+        onEvent: @escaping @Sendable (SpeechSynthesisEvent) -> Void
+    ) async throws {
+        startCount += 1
+        entered = true
+        let waiters = enteredWaiters
+        enteredWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        await withCheckedContinuation { releaseContinuation = $0 }
+        returned = true
+    }
+
+    func stop() async {
+        stopCount += 1
+        stoppedBeforeStartReturned = !returned
+    }
+
+    func waitUntilStartEntered() async {
+        if entered { return }
+        await withCheckedContinuation { enteredWaiters.append($0) }
+    }
+
+    func releaseStart() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
     }
 }
 
@@ -196,6 +291,23 @@ private final class ManualSpeechTimeoutScheduler: SpeechTimeoutScheduling, @unch
         }
         current?()
     }
+}
+
+private struct ImmediateSpeechTimeoutScheduler: SpeechTimeoutScheduling {
+    func schedule(
+        after duration: Duration,
+        action: @escaping @Sendable () -> Void
+    ) -> @Sendable () -> Void {
+        action()
+        return {}
+    }
+}
+
+private func request() -> SpeechSynthesisRequest {
+    SpeechSynthesisRequest(
+        text: "你好",
+        voiceIdentifier: SystemVoiceRenderer.stableVoiceIdentifier
+    )
 }
 
 private func sineSamples(frameCount: Int, sampleRate: Int) -> [Float] {
