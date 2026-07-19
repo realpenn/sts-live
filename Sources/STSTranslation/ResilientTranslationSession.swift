@@ -26,9 +26,9 @@ public struct TranslationEngineCandidateRequest: Equatable, Sendable {
 
 public struct TranslationHandoffWatermark: Equatable, Sendable {
     public let responseSequence: UInt64
-    public let emittedEventCount: UInt64?
+    public let emittedEventCount: UInt64
 
-    public init(responseSequence: UInt64, emittedEventCount: UInt64? = nil) {
+    public init(responseSequence: UInt64, emittedEventCount: UInt64) {
         self.responseSequence = responseSequence
         self.emittedEventCount = emittedEventCount
     }
@@ -40,9 +40,7 @@ public struct TranslationEngineCandidate: Sendable {
 
     public init(
         engine: any TranslationEngine,
-        prepareForPromotion: @escaping @Sendable (UInt64) async -> TranslationHandoffWatermark = {
-            TranslationHandoffWatermark(responseSequence: $0)
-        },
+        prepareForPromotion: @escaping @Sendable (UInt64) async -> TranslationHandoffWatermark,
         commitPromotion: @escaping @Sendable () async -> Void = {},
         cancelPromotion: @escaping @Sendable () async -> Void = {}
     ) {
@@ -305,7 +303,11 @@ public actor ResilientTranslationSession: TranslationEngine {
             )
             await finishRecovery(id: id, generationID: configuration.generationID)
         } catch {
-            if recoveryID == id { recoveryID = nil }
+            await explicitRecoveryFailed(
+                id: id,
+                lifecycle: expectedLifecycle,
+                generationID: configuration.generationID
+            )
             throw error
         }
     }
@@ -398,11 +400,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             guard
                 lifecycle == expectedLifecycle,
                 configuration != nil,
-                active?.id == old.id,
-                await validatedResumeHandle(
-                    matching: expectedResumeHandle,
-                    lifecycle: expectedLifecycle
-                )
+                active?.id == old.id
             else {
                 promotionPending = false
                 resumePromotionWaiters()
@@ -415,8 +413,17 @@ public actor ResilientTranslationSession: TranslationEngine {
         let replayFloor = highestResponseSequence
         let replayOutputsAtFloor = currentSequenceOutputs
 
-        let rotationDeadline = await clock.now + rotationInterval
-        guard lifecycle == expectedLifecycle, configuration != nil else {
+        let promotionTime = await clock.now
+        let rotationDeadline = promotionTime + rotationInterval
+        guard
+            lifecycle == expectedLifecycle,
+            configuration != nil,
+            old == nil || validatedResumeHandle(
+                matching: expectedResumeHandle,
+                at: promotionTime,
+                lifecycle: expectedLifecycle
+            )
+        else {
             promotionPending = false
             resumePromotionWaiters()
             await candidate.cancelPromotion()
@@ -497,8 +504,25 @@ public actor ResilientTranslationSession: TranslationEngine {
             active.id == connectionID,
             event.generationID == configuration.generationID
         else { return }
-        defer {
+        let countsAtAcceptance: Bool
+        switch event {
+        case .fault, .session(_, .goAway), .session(_, .closed):
+            countsAtAcceptance = true
+        default:
+            countsAtAcceptance = false
+        }
+        if countsAtAcceptance {
             receivedEventCount &+= 1
+            resumeHandoffDrainWaiters(for: connectionID)
+        }
+        defer {
+            if
+                !countsAtAcceptance,
+                lifecycle == expectedLifecycle,
+                self.active?.id == connectionID
+            {
+                receivedEventCount &+= 1
+            }
             resumeHandoffDrainWaiters(for: connectionID)
         }
 
@@ -645,7 +669,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             case .proactive:
                 return
             case .goAway:
-                if recoveryReason == .proactive { recoveryReason = .goAway }
+                if recoveryReason != .fault { recoveryReason = .goAway }
             case .fault:
                 recoveryReason = .fault
                 await startFailureBudget(
@@ -679,6 +703,43 @@ public actor ResilientTranslationSession: TranslationEngine {
                 lifecycle: expectedLifecycle,
                 generationID: configuration.generationID
             )
+        }
+    }
+
+    private func explicitRecoveryFailed(
+        id: UInt64,
+        lifecycle expectedLifecycle: UInt64,
+        generationID: UInt64
+    ) async {
+        guard isCurrentRecovery(id: id, lifecycle: expectedLifecycle) else { return }
+        switch recoveryReason {
+        case .fault, .goAway:
+            await startFailureBudget(
+                id: id,
+                lifecycle: expectedLifecycle,
+                generationID: generationID
+            )
+            guard isCurrentRecovery(id: id, lifecycle: expectedLifecycle) else { return }
+            continuation.yield(.session(
+                generationID: generationID,
+                .recovery(.reconnecting(attempt: 1, retryDelay: nil))
+            ))
+            recoveryTask = Task { [weak self] in
+                await self?.runRecovery(
+                    id: id,
+                    lifecycle: expectedLifecycle,
+                    generationID: generationID
+                )
+            }
+        case .proactive, nil:
+            recoveryID = nil
+            recoveryReason = nil
+            recoveryTask = nil
+            failureDeadlineTask?.cancel()
+            failureDeadlineTask = nil
+            failureStartedAt = nil
+            requestedProtectivePause = false
+            emittedOriginalDegradation = false
         }
     }
 
@@ -873,8 +934,20 @@ public actor ResilientTranslationSession: TranslationEngine {
         matching expected: StoredResumeHandle?,
         lifecycle expectedLifecycle: UInt64
     ) async -> Bool {
-        guard let expected else { return false }
         let now = await clock.now
+        return validatedResumeHandle(
+            matching: expected,
+            at: now,
+            lifecycle: expectedLifecycle
+        )
+    }
+
+    private func validatedResumeHandle(
+        matching expected: StoredResumeHandle?,
+        at now: Duration,
+        lifecycle expectedLifecycle: UInt64
+    ) -> Bool {
+        guard let expected else { return false }
         guard
             lifecycle == expectedLifecycle,
             configuration?.generationID == expected.generationID,
@@ -912,8 +985,7 @@ public actor ResilientTranslationSession: TranslationEngine {
 
     private func handoffDrainSatisfied(_ watermark: TranslationHandoffWatermark) -> Bool {
         guard highestResponseSequence >= watermark.responseSequence else { return false }
-        guard let emittedEventCount = watermark.emittedEventCount else { return true }
-        return receivedEventCount >= emittedEventCount
+        return receivedEventCount >= watermark.emittedEventCount
     }
 
     private func makeCandidate(
@@ -1034,7 +1106,7 @@ private actor CandidatePreparation {
     func run(afterResponseSequence sequence: UInt64) async -> TranslationHandoffWatermark {
         if let watermark { return watermark }
         guard let action = prepareAction else {
-            return TranslationHandoffWatermark(responseSequence: sequence)
+            preconditionFailure("candidate promotion preparation may only run once")
         }
         prepareAction = nil
         let watermark = await action(sequence)

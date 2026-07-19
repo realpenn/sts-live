@@ -715,7 +715,7 @@ private actor GeminiCandidatePromotion {
             : nil
         return TranslationHandoffWatermark(
             responseSequence: max(checkpoint?.responseSequence ?? sequence, sequence),
-            emittedEventCount: checkpoint?.emittedEventCount
+            emittedEventCount: checkpoint?.emittedEventCount ?? 0
         )
     }
 
