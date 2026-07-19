@@ -129,6 +129,7 @@ public enum TranslationSessionEvent: Equatable, Sendable {
     case setupComplete
     case resumableHandle(String)
     case goAway(timeLeft: Duration?)
+    case recovery(TranslationRecoveryEvent)
     case closed
 }
 
