@@ -134,17 +134,17 @@ import Testing
 
     @Test func cancellationBeforeLaunchAuthorizationDoesNotStartOrStopDriver() async {
         let driver = ScriptedSpeechDriver()
-        let scheduler = ManualSpeechTimeoutScheduler()
+        let scheduler = ScheduleBarrierSpeechTimeoutScheduler()
         let session = SpeechSynthesisSession(
             driver: driver,
             timeoutScheduler: scheduler,
             timeout: .seconds(5)
         )
-        let task = Task {
-            await Task.yield()
-            return try await session.synthesize(request())
-        }
+        let task = Task { try await session.synthesize(request()) }
+        defer { scheduler.releaseSchedule() }
+        await scheduler.waitUntilScheduled()
         task.cancel()
+        scheduler.releaseSchedule()
 
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(await driver.startCount == 0)
@@ -168,8 +168,7 @@ import Testing
         await driver.waitUntilStartEntered()
 
         task.cancel()
-        let completedBeforeRelease = await completion.waitForCompletion()
-        #expect(completedBeforeRelease)
+        await completion.waitForCompletion()
         #expect(await driver.stopCount == 0)
         await driver.releaseStart()
         await driver.waitUntilStopped()
@@ -199,8 +198,7 @@ import Testing
         await driver.waitUntilStartEntered()
 
         scheduler.fire()
-        let completedBeforeRelease = await completion.waitForCompletion()
-        #expect(completedBeforeRelease)
+        await completion.waitForCompletion()
         #expect(await driver.stopCount == 0)
         await driver.releaseStart()
         await driver.waitUntilStopped()
@@ -327,17 +325,74 @@ private actor BarrierSpeechDriver: SpeechSynthesisDriver {
 
 private actor CompletionProbe {
     private var completed = false
+    private var waiters = [CheckedContinuation<Void, Never>]()
 
     func markCompleted() {
+        guard !completed else { return }
         completed = true
+        let current = waiters
+        waiters.removeAll()
+        current.forEach { $0.resume() }
     }
 
-    func waitForCompletion(maxYields: Int = 1_000) async -> Bool {
-        for _ in 0..<maxYields {
-            if completed { return true }
-            await Task.yield()
+    func waitForCompletion() async {
+        if completed { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private final class ScheduleBarrierSpeechTimeoutScheduler: SpeechTimeoutScheduling, @unchecked Sendable {
+    private let condition = NSCondition()
+    private var action: (@Sendable () -> Void)?
+    private var scheduled = false
+    private var released = false
+    private var scheduledWaiters = [CheckedContinuation<Void, Never>]()
+
+    func schedule(
+        after duration: Duration,
+        action: @escaping @Sendable () -> Void
+    ) -> @Sendable () -> Void {
+        condition.lock()
+        self.action = action
+        scheduled = true
+        let waiters = scheduledWaiters
+        scheduledWaiters.removeAll()
+        condition.unlock()
+        waiters.forEach { $0.resume() }
+
+        condition.lock()
+        while !released {
+            condition.wait()
         }
-        return completed
+        condition.unlock()
+
+        return { [weak self] in self?.cancel() }
+    }
+
+    func waitUntilScheduled() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if scheduled {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                scheduledWaiters.append(continuation)
+                condition.unlock()
+            }
+        }
+    }
+
+    func releaseSchedule() {
+        condition.lock()
+        released = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func cancel() {
+        condition.lock()
+        action = nil
+        condition.unlock()
     }
 }
 

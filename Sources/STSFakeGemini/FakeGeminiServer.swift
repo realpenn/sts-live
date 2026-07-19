@@ -52,6 +52,7 @@ public actor FakeGeminiServer {
 
     public nonisolated let endpoint: URL
     private nonisolated let broker: EphemeralTokenBroker
+    private nonisolated let tokenIssueGate: FakeTokenIssueGate?
     private let state: FakeGeminiState
     private let group: MultiThreadedEventLoopGroup
     private let serverChannel: any Channel
@@ -61,6 +62,7 @@ public actor FakeGeminiServer {
     private init(
         endpoint: URL,
         broker: EphemeralTokenBroker,
+        tokenIssueGate: FakeTokenIssueGate?,
         state: FakeGeminiState,
         group: MultiThreadedEventLoopGroup,
         serverChannel: any Channel,
@@ -68,6 +70,7 @@ public actor FakeGeminiServer {
     ) {
         self.endpoint = endpoint
         self.broker = broker
+        self.tokenIssueGate = tokenIssueGate
         self.state = state
         self.group = group
         self.serverChannel = serverChannel
@@ -83,11 +86,12 @@ public actor FakeGeminiServer {
             script: script,
             expectedToken: issuedToken
         )
+        let tokenIssueGate = scenario == .overlappingOpen ? FakeTokenIssueGate() : nil
         let broker = EphemeralTokenBroker(
             keychain: KeychainStore(backend: FakeKeychainBackend(value: keyMaterial)),
             http: FakeTokenHTTPClient(
                 token: issuedToken,
-                issueGate: scenario == .overlappingOpen ? FakeTokenIssueGate() : nil
+                issueGate: tokenIssueGate
             )
         )
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
@@ -144,6 +148,7 @@ public actor FakeGeminiServer {
             return FakeGeminiServer(
                 endpoint: endpoint,
                 broker: broker,
+                tokenIssueGate: tokenIssueGate,
                 state: state,
                 group: group,
                 serverChannel: channel,
@@ -172,7 +177,7 @@ public actor FakeGeminiServer {
     }
 
     public func waitForSetup(count: Int) async throws -> FakeGeminiSetupObservation {
-        try await waitUntil { state.setupCount >= count }
+        try await state.waitForSetup(count: count)
         guard let observation = state.latestSetup else {
             throw FakeGeminiServerError.timeout
         }
@@ -180,7 +185,7 @@ public actor FakeGeminiServer {
     }
 
     public func waitForChunk(count: Int) async throws -> FakeGeminiChunkObservation {
-        try await waitUntil { state.receivedChunkCount >= count }
+        try await state.waitForChunk(count: count)
         guard let observation = state.latestChunk else {
             throw FakeGeminiServerError.timeout
         }
@@ -188,13 +193,28 @@ public actor FakeGeminiServer {
     }
 
     public func waitForEndStream() async throws -> Bool {
-        try await waitUntil { state.receivedEndStream }
+        try await state.waitForEndStream()
         return true
+    }
+
+    public func waitForLateResponse() async throws {
+        try await state.waitForLateResponse()
+    }
+
+    public func waitForFirstTokenIssue() async throws {
+        guard let tokenIssueGate else { throw FakeGeminiServerError.invalidFixture }
+        try await tokenIssueGate.waitForFirstIssue()
+    }
+
+    public nonisolated func releaseFirstTokenIssue() {
+        tokenIssueGate?.releaseFirstIssue()
     }
 
     public func stop() async throws {
         guard !stopped else { return }
         stopped = true
+        tokenIssueGate?.releaseFirstIssue()
+        state.cancelWaiters()
         var firstError: Error?
         do {
             try await serverChannel.close().get()
@@ -211,15 +231,6 @@ public actor FakeGeminiServer {
             firstError = firstError ?? error
         }
         if let firstError { throw firstError }
-    }
-
-    private func waitUntil(_ predicate: () -> Bool) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(2))
-        while !predicate() {
-            guard clock.now < deadline else { throw FakeGeminiServerError.timeout }
-            try await Task.sleep(for: .milliseconds(5))
-        }
     }
 
     private static func loadScript(for scenario: FakeGeminiScenario) throws -> FakeScript {
@@ -262,6 +273,18 @@ public actor FakeGeminiServer {
 }
 
 private final class FakeGeminiState: @unchecked Sendable {
+    private enum WaitCondition {
+        case setupCount(Int)
+        case chunkCount(Int)
+        case endStream
+        case lateResponse
+    }
+
+    private struct StateWaiter {
+        let condition: WaitCondition
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private let lock = NSLock()
     private let scenario: FakeGeminiScenario
     private let script: FakeScript
@@ -274,6 +297,8 @@ private final class FakeGeminiState: @unchecked Sendable {
     private var chunks: [FakeGeminiChunkObservation] = []
     private var endStream = false
     private var didSendLateResponse = false
+    private var waiters: [UUID: StateWaiter] = [:]
+    private var waitersCancelled = false
 
     init(scenario: FakeGeminiScenario, script: FakeScript, expectedToken: String) {
         self.scenario = scenario
@@ -305,6 +330,32 @@ private final class FakeGeminiState: @unchecked Sendable {
         withLock { didSendLateResponse }
     }
 
+    func waitForSetup(count: Int) async throws {
+        try await wait(for: .setupCount(count))
+    }
+
+    func waitForChunk(count: Int) async throws {
+        try await wait(for: .chunkCount(count))
+    }
+
+    func waitForEndStream() async throws {
+        try await wait(for: .endStream)
+    }
+
+    func waitForLateResponse() async throws {
+        try await wait(for: .lateResponse)
+    }
+
+    func cancelWaiters() {
+        let continuations = withLock {
+            waitersCancelled = true
+            let current = waiters.values.map(\.continuation)
+            waiters.removeAll()
+            return current
+        }
+        continuations.forEach { $0.resume(throwing: CancellationError()) }
+    }
+
     func accepts(_ head: HTTPRequestHead) -> Bool {
         withLock {
             head.uri == FakeGeminiServer.constrainedPath
@@ -322,7 +373,7 @@ private final class FakeGeminiState: @unchecked Sendable {
     }
 
     func actions(connection: Int, data: Data) -> [FakeAction] {
-        withLock {
+        let result: [FakeAction] = withLock {
             clientMessageCounts[connection, default: 0] += 1
             guard
                 let object = try? JSONSerialization.jsonObject(with: data),
@@ -370,14 +421,75 @@ private final class FakeGeminiState: @unchecked Sendable {
             }
             return responseActions(connection: connection, chunk: localChunk)
         }
+        resumeSatisfiedWaiters()
+        return result
     }
 
     func markSetupComplete(connection: Int) {
         _ = withLock { setupCompleteConnections.insert(connection) }
+        resumeSatisfiedWaiters()
     }
 
     func markLateResponseSent() {
         withLock { didSendLateResponse = true }
+        resumeSatisfiedWaiters()
+    }
+
+    private func wait(for condition: WaitCondition) async throws {
+        let id = UUID()
+        try await withCheckedThrowingContinuation { continuation in
+            let immediateResult: Result<Void, Error>? = withLock {
+                if waitersCancelled {
+                    return .failure(CancellationError())
+                }
+                if isSatisfied(condition) {
+                    return .success(())
+                }
+                waiters[id] = StateWaiter(
+                    condition: condition,
+                    continuation: continuation
+                )
+                return nil
+            }
+            if let immediateResult {
+                continuation.resume(with: immediateResult)
+                return
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+                self?.timeoutWaiter(id)
+            }
+        }
+    }
+
+    private func resumeSatisfiedWaiters() {
+        let continuations = withLock {
+            let ready = waiters.filter { isSatisfied($0.value.condition) }
+            for id in ready.keys {
+                waiters.removeValue(forKey: id)
+            }
+            return ready.values.map(\.continuation)
+        }
+        continuations.forEach { $0.resume() }
+    }
+
+    private func timeoutWaiter(_ id: UUID) {
+        let continuation = withLock {
+            waiters.removeValue(forKey: id)?.continuation
+        }
+        continuation?.resume(throwing: FakeGeminiServerError.timeout)
+    }
+
+    private func isSatisfied(_ condition: WaitCondition) -> Bool {
+        switch condition {
+        case let .setupCount(count):
+            setups.count >= count
+        case let .chunkCount(count):
+            chunks.count >= count
+        case .endStream:
+            endStream
+        case .lateResponse:
+            didSendLateResponse
+        }
     }
 
     private func recordSetup(connection: Int, setup: [String: Any]) {
@@ -594,7 +706,7 @@ private struct FakeTokenHTTPClient: EphemeralTokenHTTPClient, CustomStringConver
     let issueGate: FakeTokenIssueGate?
 
     func send(_ request: TokenHTTPRequest) async throws -> TokenHTTPResponse {
-        await issueGate?.delayFirstIssue()
+        await issueGate?.blockFirstIssue()
         let body = try JSONEncoder().encode(FakeTokenResponse(name: token))
         return TokenHTTPResponse(statusCode: 200, body: body)
     }
@@ -603,14 +715,76 @@ private struct FakeTokenHTTPClient: EphemeralTokenHTTPClient, CustomStringConver
     var debugDescription: String { description }
 }
 
-private actor FakeTokenIssueGate {
+private final class FakeTokenIssueGate: @unchecked Sendable {
+    private let lock = NSLock()
     private var issueCount = 0
+    private var firstIssueStarted = false
+    private var firstIssueReleased = false
+    private var startWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var releaseWaiters = [CheckedContinuation<Void, Never>]()
 
-    func delayFirstIssue() async {
-        issueCount += 1
-        if issueCount == 1 {
-            try? await Task.sleep(for: .milliseconds(100))
+    func blockFirstIssue() async {
+        let (isFirstIssue, started) = lock.withLock {
+            issueCount += 1
+            let isFirstIssue = issueCount == 1
+            if isFirstIssue {
+                firstIssueStarted = true
+            }
+            let started = isFirstIssue ? Array(startWaiters.values) : []
+            if isFirstIssue { startWaiters.removeAll() }
+            return (isFirstIssue, started)
         }
+        started.forEach { $0.resume() }
+
+        guard isFirstIssue else { return }
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if firstIssueReleased {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                releaseWaiters.append(continuation)
+                lock.unlock()
+            }
+        }
+    }
+
+    func waitForFirstIssue() async throws {
+        let id = UUID()
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if firstIssueStarted {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            startWaiters[id] = continuation
+            lock.unlock()
+
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+                self?.timeoutStartWaiter(id)
+            }
+        }
+    }
+
+    func releaseFirstIssue() {
+        lock.lock()
+        guard !firstIssueReleased else {
+            lock.unlock()
+            return
+        }
+        firstIssueReleased = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        lock.unlock()
+        waiters.forEach { $0.resume() }
+    }
+
+    private func timeoutStartWaiter(_ id: UUID) {
+        lock.lock()
+        let waiter = startWaiters.removeValue(forKey: id)
+        lock.unlock()
+        waiter?.resume(throwing: FakeGeminiServerError.timeout)
     }
 }
 

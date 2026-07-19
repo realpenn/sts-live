@@ -171,7 +171,10 @@ struct GeminiLiveEngineTests {
             connection.deliver(corruptNonfinalOutputMessage())
             connection.deliver(normalOutputMessage())
             connection.deliver(normalOutputMessage())
-            try await Task.sleep(for: .milliseconds(30))
+            _ = await recorder.waitForEvent {
+                $0 == .fault(generationID: 35, .protocolViolation)
+            }
+            await recorder.waitForOutputCount(2)
 
             let events = await recorder.allEvents
             #expect(events.contains {
@@ -209,7 +212,8 @@ struct GeminiLiveEngineTests {
                 segmentID: 5_601,
                 generationID: 56
             ))
-            try await Task.sleep(for: .milliseconds(250))
+            try await fake.waitForLateResponse()
+            await recorder.waitForOutputCount(1)
             #expect(await fake.sentLateResponse)
             let outputs = await recorder.outputs
             #expect(outputs.map(\.generationID) == [56])
@@ -226,8 +230,10 @@ struct GeminiLiveEngineTests {
             let staleOpen = Task {
                 try await engine.open(.japaneseToSimplifiedChinese(generationID: 200))
             }
-            try await Task.sleep(for: .milliseconds(10))
+            defer { fake.releaseFirstTokenIssue() }
+            try await fake.waitForFirstTokenIssue()
             try await engine.open(.japaneseToSimplifiedChinese(generationID: 201))
+            fake.releaseFirstTokenIssue()
             await #expect(throws: TranslationEngineError.setupRejected) {
                 try await staleOpen.value
             }
@@ -267,7 +273,9 @@ struct GeminiLiveEngineTests {
             await #expect(throws: TranslationEngineError.setupRejected) {
                 try await staleOpen.value
             }
-            try await Task.sleep(for: .milliseconds(20))
+            _ = await recorder.waitForEvent {
+                $0 == .session(generationID: 302, .setupComplete)
+            }
 
             let events = await recorder.allEvents
             #expect(!events.contains { $0.generationID == 301 })
@@ -305,7 +313,13 @@ struct GeminiLiveEngineTests {
             old.deliver(goAwayMessage())
             current.deliver(rateLimitMessage())
             current.deliver(normalOutputMessage())
-            try await Task.sleep(for: .milliseconds(20))
+            _ = await recorder.waitForEvent {
+                $0 == .fault(generationID: 402, .rateLimited)
+            }
+            _ = await recorder.waitForEvent {
+                guard case let .output(output) = $0 else { return false }
+                return output.generationID == 402 && output.sourceSegmentID == 40_201
+            }
 
             let events = await recorder.allEvents
             #expect(events.filter { $0.generationID == 401 } == [
@@ -479,7 +493,19 @@ private enum TestError: Error {
 }
 
 private actor TranslationEventRecorder {
+    private struct EventWaiter {
+        let predicate: @Sendable (TranslationEvent) -> Bool
+        let continuation: CheckedContinuation<TranslationEvent, Never>
+    }
+
+    private struct OutputCountWaiter {
+        let count: Int
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
     private var events: [TranslationEvent] = []
+    private var eventWaiters: [EventWaiter] = []
+    private var outputCountWaiters: [OutputCountWaiter] = []
 
     var outputs: [TranslationOutput] {
         events.compactMap {
@@ -492,6 +518,49 @@ private actor TranslationEventRecorder {
 
     func append(_ event: TranslationEvent) {
         events.append(event)
+
+        var remainingEventWaiters: [EventWaiter] = []
+        for waiter in eventWaiters {
+            if waiter.predicate(event) {
+                waiter.continuation.resume(returning: event)
+            } else {
+                remainingEventWaiters.append(waiter)
+            }
+        }
+        eventWaiters = remainingEventWaiters
+
+        let outputCount = outputs.count
+        var remainingOutputWaiters: [OutputCountWaiter] = []
+        for waiter in outputCountWaiters {
+            if outputCount >= waiter.count {
+                waiter.continuation.resume()
+            } else {
+                remainingOutputWaiters.append(waiter)
+            }
+        }
+        outputCountWaiters = remainingOutputWaiters
+    }
+
+    func waitForEvent(
+        where predicate: @escaping @Sendable (TranslationEvent) -> Bool
+    ) async -> TranslationEvent {
+        if let event = events.first(where: predicate) { return event }
+        return await withCheckedContinuation { continuation in
+            eventWaiters.append(EventWaiter(
+                predicate: predicate,
+                continuation: continuation
+            ))
+        }
+    }
+
+    func waitForOutputCount(_ count: Int) async {
+        if outputs.count >= count { return }
+        await withCheckedContinuation { continuation in
+            outputCountWaiters.append(OutputCountWaiter(
+                count: count,
+                continuation: continuation
+            ))
+        }
     }
 }
 
@@ -528,10 +597,16 @@ private final class ScriptedGeminiTransport: GeminiLiveTransport, @unchecked Sen
 }
 
 private final class ScriptedGeminiConnection: GeminiLiveConnection, @unchecked Sendable {
+    private struct ReceiveCountWaiter {
+        let count: Int
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private let lock = NSLock()
     private var messages: [Data]
     private var waiters: [CheckedContinuation<Data, Error>] = []
     private var receiveCount = 0
+    private var receiveCountWaiters: [UUID: ReceiveCountWaiter] = [:]
 
     init(initialMessages: [Data] = []) {
         messages = initialMessages
@@ -548,12 +623,15 @@ private final class ScriptedGeminiConnection: GeminiLiveConnection, @unchecked S
 
     private func beginReceive() -> Data? {
         lock.lock()
-        defer { lock.unlock() }
         receiveCount += 1
-        if !messages.isEmpty {
-            return messages.removeFirst()
+        let ready = receiveCountWaiters.filter { $0.value.count <= receiveCount }
+        for id in ready.keys {
+            receiveCountWaiters.removeValue(forKey: id)
         }
-        return nil
+        let message = messages.isEmpty ? nil : messages.removeFirst()
+        lock.unlock()
+        ready.values.forEach { $0.continuation.resume() }
+        return message
     }
 
     private func register(_ continuation: CheckedContinuation<Data, Error>) {
@@ -583,19 +661,31 @@ private final class ScriptedGeminiConnection: GeminiLiveConnection, @unchecked S
     }
 
     func waitForReceiveCount(_ count: Int) async throws {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(2))
-        while true {
-            if currentReceiveCount() >= count { return }
-            guard clock.now < deadline else { throw TestError.timeout }
-            try await Task.sleep(for: .milliseconds(5))
+        let id = UUID()
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if receiveCount >= count {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            receiveCountWaiters[id] = ReceiveCountWaiter(
+                count: count,
+                continuation: continuation
+            )
+            lock.unlock()
+
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak self] in
+                self?.timeoutReceiveCountWaiter(id)
+            }
         }
     }
 
-    private func currentReceiveCount() -> Int {
+    private func timeoutReceiveCountWaiter(_ id: UUID) {
         lock.lock()
-        defer { lock.unlock() }
-        return receiveCount
+        let waiter = receiveCountWaiters.removeValue(forKey: id)
+        lock.unlock()
+        waiter?.continuation.resume(throwing: TestError.timeout)
     }
 }
 
