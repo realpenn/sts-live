@@ -1,6 +1,16 @@
 import Foundation
 import STSSecurity
 
+protocol GeminiLiveTransport: Sendable {
+    func connect(request: URLRequest) async throws -> any GeminiLiveConnection
+}
+
+protocol GeminiLiveConnection: AnyObject, Sendable {
+    func send(_ data: Data) async throws
+    func receive() async throws -> Data
+    func close()
+}
+
 public actor GeminiLiveEngine: TranslationEngine {
     public static let model = "models/gemini-3.5-live-translate-preview"
     public static let inputMIMEType = "audio/pcm;rate=16000"
@@ -15,10 +25,10 @@ public actor GeminiLiveEngine: TranslationEngine {
     private let continuation: AsyncThrowingStream<TranslationEvent, Error>.Continuation
     private let endpoint: URL
     private let tokens: EphemeralTokenBroker
+    private let transport: any GeminiLiveTransport
 
     private var configuration: TranslationConfiguration?
-    private var session: URLSession?
-    private var webSocketTask: URLSessionWebSocketTask?
+    private var connection: (any GeminiLiveConnection)?
     private var receiveTask: Task<Void, Never>?
     private var connectionEpoch: UInt64 = 0
     private var pendingBindings: [SourceBinding] = []
@@ -33,6 +43,20 @@ public actor GeminiLiveEngine: TranslationEngine {
     ) {
         self.endpoint = endpoint
         self.tokens = tokens
+        transport = URLSessionGeminiLiveTransport()
+        let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
+        eventStream = pair.stream
+        continuation = pair.continuation
+    }
+
+    init(
+        endpoint: URL,
+        tokens: EphemeralTokenBroker,
+        transport: any GeminiLiveTransport
+    ) {
+        self.endpoint = endpoint
+        self.tokens = tokens
+        self.transport = transport
         let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
         eventStream = pair.stream
         continuation = pair.continuation
@@ -40,8 +64,7 @@ public actor GeminiLiveEngine: TranslationEngine {
 
     deinit {
         receiveTask?.cancel()
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        session?.invalidateAndCancel()
+        connection?.close()
         continuation.finish()
     }
 
@@ -59,13 +82,14 @@ public actor GeminiLiveEngine: TranslationEngine {
 
         self.configuration = configuration
         try await connect(
+            generationID: configuration.generationID,
             resumptionHandle: nil,
             resetSessionState: true
         )
     }
 
     public func sendAudio(_ chunk: TranslationInput) async throws {
-        guard let configuration, let webSocketTask else {
+        guard let configuration, let connection else {
             throw TranslationEngineError.notOpen
         }
         guard chunk.generationID == configuration.generationID else {
@@ -94,9 +118,9 @@ public actor GeminiLiveEngine: TranslationEngine {
         let inserted = try register(binding)
         segmentChunkCounts[chunk.segmentID, default: 0] += 1
         do {
-            try await webSocketTask.send(.data(payload))
+            try await connection.send(payload)
         } catch {
-            guard epoch == connectionEpoch, self.webSocketTask === webSocketTask else {
+            guard isCurrent(connection, epoch: epoch) else {
                 throw error
             }
             let remaining = max(0, segmentChunkCounts[chunk.segmentID, default: 1] - 1)
@@ -111,19 +135,26 @@ public actor GeminiLiveEngine: TranslationEngine {
     }
 
     public func endStream() async throws {
-        guard let webSocketTask else { throw TranslationEngineError.notOpen }
-        try await webSocketTask.send(.data(try GeminiMessageCodec.endStream()))
+        guard let connection else { throw TranslationEngineError.notOpen }
+        try await connection.send(try GeminiMessageCodec.endStream())
     }
 
     public func resume(handle: String) async throws {
-        guard configuration != nil else { throw TranslationEngineError.notOpen }
+        guard let configuration else { throw TranslationEngineError.notOpen }
         try await connect(
+            generationID: configuration.generationID,
             resumptionHandle: handle,
             resetSessionState: false
         )
     }
 
     public func close() async {
+        if let configuration {
+            continuation.yield(.session(
+                generationID: configuration.generationID,
+                .closed
+            ))
+        }
         connectionEpoch &+= 1
         closeConnection()
         configuration = nil
@@ -131,6 +162,7 @@ public actor GeminiLiveEngine: TranslationEngine {
     }
 
     private func connect(
+        generationID: UInt64,
         resumptionHandle: String?,
         resetSessionState: Bool
     ) async throws {
@@ -152,19 +184,23 @@ public actor GeminiLiveEngine: TranslationEngine {
             request.setValue("Token \($0)", forHTTPHeaderField: "Authorization")
         }
 
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        let session = URLSession(configuration: configuration)
-        let task = session.webSocketTask(with: request)
-        self.session = session
-        webSocketTask = task
-        task.resume()
+        let candidate = try await transport.connect(request: request)
+        guard epoch == connectionEpoch else {
+            candidate.close()
+            throw TranslationEngineError.setupRejected
+        }
+        connection = candidate
 
         do {
-            try await task.send(.data(try GeminiMessageCodec.setup(handle: resumptionHandle)))
-            try await waitForSetupComplete(task: task, epoch: epoch)
+            try await candidate.send(try GeminiMessageCodec.setup(handle: resumptionHandle))
+            guard isCurrent(candidate, epoch: epoch) else {
+                throw TranslationEngineError.setupRejected
+            }
+            try await waitForSetupComplete(
+                connection: candidate,
+                epoch: epoch,
+                generationID: generationID
+            )
         } catch {
             if epoch == connectionEpoch {
                 closeConnection(discardSessionState: false)
@@ -172,19 +208,29 @@ public actor GeminiLiveEngine: TranslationEngine {
             throw error
         }
 
-        guard epoch == connectionEpoch else { return }
-        continuation.yield(.session(.setupComplete))
+        guard isCurrent(candidate, epoch: epoch) else {
+            throw TranslationEngineError.setupRejected
+        }
+        continuation.yield(.session(generationID: generationID, .setupComplete))
         receiveTask = Task { [weak self] in
-            await self?.receiveLoop(task: task, epoch: epoch)
+            await self?.receiveLoop(
+                connection: candidate,
+                epoch: epoch,
+                generationID: generationID
+            )
         }
     }
 
     private func waitForSetupComplete(
-        task: URLSessionWebSocketTask,
-        epoch: UInt64
+        connection: any GeminiLiveConnection,
+        epoch: UInt64,
+        generationID: UInt64
     ) async throws {
-        while epoch == connectionEpoch {
-            let data = try await data(from: task.receive())
+        while isCurrent(connection, epoch: epoch) {
+            let data = try await connection.receive()
+            guard isCurrent(connection, epoch: epoch) else {
+                throw TranslationEngineError.setupRejected
+            }
             let message = try GeminiMessageCodec.decodeServer(data)
             if message.error != nil {
                 throw TranslationEngineError.setupRejected
@@ -192,66 +238,126 @@ public actor GeminiLiveEngine: TranslationEngine {
             if let update = message.sessionResumptionUpdate,
                update.resumable,
                !update.newHandle.isEmpty {
-                continuation.yield(.session(.resumableHandle(update.newHandle)))
+                guard isCurrent(connection, epoch: epoch) else {
+                    throw TranslationEngineError.setupRejected
+                }
+                continuation.yield(.session(
+                    generationID: generationID,
+                    .resumableHandle(update.newHandle)
+                ))
             }
             if message.setupComplete != nil {
+                guard isCurrent(connection, epoch: epoch) else {
+                    throw TranslationEngineError.setupRejected
+                }
                 return
             }
         }
         throw TranslationEngineError.setupRejected
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask, epoch: UInt64) async {
+    private func receiveLoop(
+        connection: any GeminiLiveConnection,
+        epoch: UInt64,
+        generationID: UInt64
+    ) async {
         do {
             while !Task.isCancelled {
-                let data = try await data(from: task.receive())
-                guard epoch == connectionEpoch else { return }
+                let data = try await connection.receive()
+                guard isCurrent(connection, epoch: epoch) else { return }
                 do {
-                    try handleServerMessage(data, epoch: epoch)
+                    try handleServerMessage(
+                        data,
+                        epoch: epoch,
+                        generationID: generationID
+                    )
                 } catch {
-                    continuation.yield(.fault(.protocolViolation))
+                    continuation.yield(.fault(
+                        generationID: generationID,
+                        .protocolViolation
+                    ))
                 }
             }
         } catch is CancellationError {
             return
         } catch {
-            guard epoch == connectionEpoch, webSocketTask === task else { return }
-            continuation.yield(.fault(.disconnected))
+            guard isCurrent(connection, epoch: epoch) else { return }
+            continuation.yield(.fault(generationID: generationID, .disconnected))
         }
     }
 
-    private func handleServerMessage(_ data: Data, epoch: UInt64) throws {
+    private func handleServerMessage(
+        _ data: Data,
+        epoch: UInt64,
+        generationID: UInt64
+    ) throws {
         guard epoch == connectionEpoch else { return }
         let message = try GeminiMessageCodec.decodeServer(data)
 
         if let error = message.error {
-            continuation.yield(.fault(error.code == 429 ? .rateLimited : .protocolViolation))
+            continuation.yield(.fault(
+                generationID: generationID,
+                error.code == 429 ? .rateLimited : .protocolViolation
+            ))
         }
         if message.goAway != nil {
-            continuation.yield(.session(.goAway(
-                timeLeft: duration(from: message.goAway?.timeLeft)
-            )))
+            continuation.yield(.session(
+                generationID: generationID,
+                .goAway(timeLeft: duration(from: message.goAway?.timeLeft))
+            ))
         }
         if let update = message.sessionResumptionUpdate,
            update.resumable,
            !update.newHandle.isEmpty {
-            continuation.yield(.session(.resumableHandle(update.newHandle)))
+            continuation.yield(.session(
+                generationID: generationID,
+                .resumableHandle(update.newHandle)
+            ))
         }
         if message.setupComplete != nil {
-            continuation.yield(.session(.setupComplete))
+            continuation.yield(.session(generationID: generationID, .setupComplete))
         }
         if let content = message.serverContent {
-            handleServerContent(content)
+            handleServerContent(content, generationID: generationID)
         }
     }
 
-    private func handleServerContent(_ content: GeminiServerContent) {
+    private func handleServerContent(
+        _ content: GeminiServerContent,
+        generationID: UInt64
+    ) {
+        var pcm = Data()
+        for part in content.modelTurn?.parts ?? [] {
+            guard let inlineData = part.inlineData else { continue }
+            guard
+                inlineData.mimeType == Self.outputMIMEType,
+                let decoded = Data(base64Encoded: inlineData.data)
+            else {
+                continuation.yield(.fault(
+                    generationID: generationID,
+                    .protocolViolation
+                ))
+                return
+            }
+            pcm.append(decoded)
+        }
+        guard pcm.count.isMultiple(of: MemoryLayout<Int16>.size) else {
+            continuation.yield(.fault(
+                generationID: generationID,
+                .invalidOutputPCM(byteCount: pcm.count)
+            ))
+            return
+        }
+
         var turn: ActiveTurn
         if let activeTurn {
             turn = activeTurn
         } else {
             guard !pendingBindings.isEmpty else {
-                continuation.yield(.fault(.protocolViolation))
+                continuation.yield(.fault(
+                    generationID: generationID,
+                    .protocolViolation
+                ))
                 return
             }
             let binding = pendingBindings.removeFirst()
@@ -264,29 +370,17 @@ public actor GeminiLiveEngine: TranslationEngine {
             )
         }
 
-        var pcm = Data()
-        for part in content.modelTurn?.parts ?? [] {
-            guard let inlineData = part.inlineData else { continue }
-            guard
-                inlineData.mimeType == Self.outputMIMEType,
-                let decoded = Data(base64Encoded: inlineData.data)
-            else {
-                continuation.yield(.fault(.protocolViolation))
-                return
-            }
-            pcm.append(decoded)
-        }
-        guard pcm.count.isMultiple(of: MemoryLayout<Int16>.size) else {
-            continuation.yield(.fault(.invalidOutputPCM(byteCount: pcm.count)))
-            finishTurnIfNeeded(&turn, content: content)
-            return
-        }
-
         if let transcription = content.inputTranscription {
-            turn.inputTranscription = .partial(transcription.text)
+            turn.inputTranscription = merging(
+                turn.inputTranscription,
+                fragment: transcription.text
+            )
         }
         if let transcription = content.outputTranscription {
-            turn.outputTranscription = .partial(transcription.text)
+            turn.outputTranscription = merging(
+                turn.outputTranscription,
+                fragment: transcription.text
+            )
         }
         let generationComplete = content.generationComplete ?? false
         let turnComplete = content.turnComplete ?? false
@@ -327,6 +421,45 @@ public actor GeminiLiveEngine: TranslationEngine {
         return .final(text)
     }
 
+    private func merging(
+        _ state: TranscriptionState,
+        fragment: String
+    ) -> TranscriptionState {
+        let existing: String
+        let isFinal: Bool
+        switch state {
+        case .unavailable:
+            existing = ""
+            isFinal = false
+        case let .partial(text):
+            existing = text
+            isFinal = false
+        case let .final(text):
+            existing = text
+            isFinal = true
+        }
+
+        let text = mergeTranscriptionText(existing: existing, fragment: fragment)
+        return isFinal ? .final(text) : .partial(text)
+    }
+
+    private func mergeTranscriptionText(existing: String, fragment: String) -> String {
+        guard !existing.isEmpty else { return fragment }
+        guard !fragment.isEmpty else { return existing }
+        if fragment.hasPrefix(existing) { return fragment }
+        if existing.hasPrefix(fragment) || existing.hasSuffix(fragment) { return existing }
+
+        let existingCharacters = Array(existing)
+        let fragmentCharacters = Array(fragment)
+        let maximumOverlap = min(existingCharacters.count, fragmentCharacters.count)
+        for overlap in stride(from: maximumOverlap, through: 1, by: -1) {
+            if existingCharacters.suffix(overlap) == fragmentCharacters.prefix(overlap) {
+                return existing + String(fragmentCharacters.dropFirst(overlap))
+            }
+        }
+        return existing + fragment
+    }
+
     private func finishTurnIfNeeded(_ turn: inout ActiveTurn, content: GeminiServerContent) {
         if content.turnComplete == true || content.interrupted == true {
             completedSegmentIDs.insert(turn.binding.segmentID)
@@ -348,10 +481,57 @@ public actor GeminiLiveEngine: TranslationEngine {
         return .seconds(seconds)
     }
 
-    private func data(
-        from message: URLSessionWebSocketTask.Message
-    ) throws -> Data {
-        switch message {
+    private func isCurrent(
+        _ candidate: any GeminiLiveConnection,
+        epoch: UInt64
+    ) -> Bool {
+        guard let connection else { return false }
+        return epoch == connectionEpoch
+            && ObjectIdentifier(connection) == ObjectIdentifier(candidate)
+    }
+
+    private func closeConnection(discardSessionState: Bool = true) {
+        receiveTask?.cancel()
+        receiveTask = nil
+        connection?.close()
+        connection = nil
+        if discardSessionState {
+            pendingBindings.removeAll(keepingCapacity: true)
+            activeTurn = nil
+            completedSegmentIDs.removeAll(keepingCapacity: true)
+            segmentChunkCounts.removeAll(keepingCapacity: true)
+        }
+    }
+}
+
+private struct URLSessionGeminiLiveTransport: GeminiLiveTransport {
+    func connect(request: URLRequest) async throws -> any GeminiLiveConnection {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        let session = URLSession(configuration: configuration)
+        let task = session.webSocketTask(with: request)
+        task.resume()
+        return URLSessionGeminiLiveConnection(session: session, task: task)
+    }
+}
+
+private final class URLSessionGeminiLiveConnection: GeminiLiveConnection, @unchecked Sendable {
+    private let session: URLSession
+    private let task: URLSessionWebSocketTask
+
+    init(session: URLSession, task: URLSessionWebSocketTask) {
+        self.session = session
+        self.task = task
+    }
+
+    func send(_ data: Data) async throws {
+        try await task.send(.data(data))
+    }
+
+    func receive() async throws -> Data {
+        switch try await task.receive() {
         case let .data(data):
             data
         case let .string(string):
@@ -361,19 +541,9 @@ public actor GeminiLiveEngine: TranslationEngine {
         }
     }
 
-    private func closeConnection(discardSessionState: Bool = true) {
-        receiveTask?.cancel()
-        receiveTask = nil
-        webSocketTask?.cancel(with: .goingAway, reason: nil)
-        webSocketTask = nil
-        session?.invalidateAndCancel()
-        session = nil
-        if discardSessionState {
-            pendingBindings.removeAll(keepingCapacity: true)
-            activeTurn = nil
-            completedSegmentIDs.removeAll(keepingCapacity: true)
-            segmentChunkCounts.removeAll(keepingCapacity: true)
-        }
+    func close() {
+        task.cancel(with: .goingAway, reason: nil)
+        session.invalidateAndCancel()
     }
 }
 

@@ -129,6 +129,7 @@ public enum TranslationSessionEvent: Equatable, Sendable {
     case setupComplete
     case resumableHandle(String)
     case goAway(timeLeft: Duration?)
+    case closed
 }
 
 public enum TranslationFault: Equatable, Sendable {
@@ -139,9 +140,18 @@ public enum TranslationFault: Equatable, Sendable {
 }
 
 public enum TranslationEvent: Equatable, Sendable {
-    case session(TranslationSessionEvent)
+    case session(generationID: UInt64, TranslationSessionEvent)
     case output(TranslationOutput)
-    case fault(TranslationFault)
+    case fault(generationID: UInt64, TranslationFault)
+
+    public var generationID: UInt64 {
+        switch self {
+        case let .session(generationID, _), let .fault(generationID, _):
+            generationID
+        case let .output(output):
+            output.generationID
+        }
+    }
 }
 
 public enum TranslationEngineError: Error, Equatable, Sendable {

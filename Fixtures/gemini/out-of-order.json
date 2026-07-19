@@ -6,7 +6,7 @@
       "triggerChunk": 2,
       "delayMilliseconds": 0,
       "serverSequence": 2,
-      "outputTranscription": "wire-translation",
+      "outputTranscription": "ni ",
       "turnComplete": false
     },
     {
@@ -14,13 +14,23 @@
       "delayMilliseconds": 5,
       "serverSequence": 3,
       "audioBase64": "CAAKAA==",
+      "outputTranscription": "hao",
       "turnComplete": false
     },
     {
       "triggerChunk": 2,
       "delayMilliseconds": 10,
       "serverSequence": 1,
-      "inputTranscription": "wire-source",
+      "inputTranscription": "kon",
+      "outputTranscription": "ni hao",
+      "turnComplete": false
+    },
+    {
+      "triggerChunk": 2,
+      "delayMilliseconds": 15,
+      "serverSequence": 4,
+      "inputTranscription": "konnichiwa",
+      "outputTranscription": "ni hao",
       "generationComplete": true,
       "turnComplete": true
     }
