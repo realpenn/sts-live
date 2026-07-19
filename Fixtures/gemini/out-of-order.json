@@ -1,0 +1,28 @@
+{
+  "name": "out-of-order",
+  "setupDelayMilliseconds": 0,
+  "responses": [
+    {
+      "triggerChunk": 2,
+      "delayMilliseconds": 0,
+      "serverSequence": 2,
+      "outputTranscription": "wire-translation",
+      "turnComplete": false
+    },
+    {
+      "triggerChunk": 2,
+      "delayMilliseconds": 5,
+      "serverSequence": 3,
+      "audioBase64": "CAAKAA==",
+      "turnComplete": false
+    },
+    {
+      "triggerChunk": 2,
+      "delayMilliseconds": 10,
+      "serverSequence": 1,
+      "inputTranscription": "wire-source",
+      "generationComplete": true,
+      "turnComplete": true
+    }
+  ]
+}

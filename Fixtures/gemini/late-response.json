@@ -1,0 +1,22 @@
+{
+  "name": "late-response",
+  "setupDelayMilliseconds": 0,
+  "responses": [
+    {
+      "connection": 1,
+      "triggerChunk": 1,
+      "delayMilliseconds": 150,
+      "serverSequence": 1,
+      "audioBase64": "BAAFAA==",
+      "outputTranscription": "old-generation"
+    },
+    {
+      "connection": 2,
+      "triggerChunk": 1,
+      "delayMilliseconds": 10,
+      "serverSequence": 2,
+      "audioBase64": "BgAHAA==",
+      "outputTranscription": "current-generation"
+    }
+  ]
+}

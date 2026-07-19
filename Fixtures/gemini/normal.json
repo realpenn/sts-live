@@ -1,0 +1,22 @@
+{
+  "name": "normal",
+  "setupDelayMilliseconds": 0,
+  "responses": [
+    {
+      "triggerChunk": 1,
+      "delayMilliseconds": 0,
+      "serverSequence": 1,
+      "audioBase64": "AAABAA==",
+      "inputTranscription": "konnichiwa",
+      "outputTranscription": "ni hao"
+    },
+    {
+      "triggerChunk": 2,
+      "delayMilliseconds": 0,
+      "serverSequence": 2,
+      "audioBase64": "AgADAA==",
+      "inputTranscription": "konnichiwa",
+      "outputTranscription": "ni hao"
+    }
+  ]
+}
