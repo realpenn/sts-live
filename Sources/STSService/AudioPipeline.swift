@@ -64,6 +64,10 @@ public struct AudioPipelineDependencies: Sendable {
     public typealias Decode = @Sendable (
         SessionOpen
     ) -> AsyncThrowingStream<PCMBlock, Error>
+    public typealias Produce = @Sendable (
+        _ request: SessionOpen,
+        _ consume: @escaping @Sendable (PCMBlock) async -> Bool
+    ) async throws -> Void
     public typealias ReadCached = @Sendable (
         _ shardIndex: Int,
         _ generationID: UInt64
@@ -71,7 +75,10 @@ public struct AudioPipelineDependencies: Sendable {
     public typealias Render = @Sendable (
         _ decoded: PCMBlock,
         _ shardIndex: Int
-    ) async throws -> AudioPipelineRenderResult
+    ) async throws -> AudioPipelineRenderResult?
+    public typealias FinishRendering = @Sendable (
+        _ generationID: UInt64
+    ) async throws -> [AudioPipelineRenderResult]
     public typealias WriteCached = @Sendable (
         _ shardIndex: Int,
         _ rendered: PCMBlock
@@ -81,9 +88,11 @@ public struct AudioPipelineDependencies: Sendable {
     public typealias SetDubbingMode = @Sendable (DubbingMode) async -> Void
     public typealias OutputControl = @Sendable () async throws -> Void
 
-    let decode: Decode
+    let decode: Decode?
+    let produce: Produce?
     let readCached: ReadCached
     let render: Render
+    let finishRendering: FinishRendering
     let writeCached: WriteCached
     let play: Play
     let cancelGeneration: CancelGeneration
@@ -92,9 +101,11 @@ public struct AudioPipelineDependencies: Sendable {
     let resumeOutput: OutputControl
 
     public init(
-        decode: @escaping Decode,
+        decode: Decode? = nil,
+        produce: Produce? = nil,
         readCached: @escaping ReadCached,
         render: @escaping Render,
+        finishRendering: @escaping FinishRendering = { _ in [] },
         writeCached: @escaping WriteCached,
         play: @escaping Play,
         cancelGeneration: @escaping CancelGeneration,
@@ -102,9 +113,12 @@ public struct AudioPipelineDependencies: Sendable {
         pauseOutput: @escaping OutputControl = {},
         resumeOutput: @escaping OutputControl = {}
     ) {
+        precondition(decode != nil || produce != nil)
         self.decode = decode
+        self.produce = produce
         self.readCached = readCached
         self.render = render
+        self.finishRendering = finishRendering
         self.writeCached = writeCached
         self.play = play
         self.cancelGeneration = cancelGeneration
@@ -144,10 +158,12 @@ public actor AudioPipeline {
     private var maximumDecodedQueueDepth = 0
     private var chineseCoverageEnd = 0.0
     private var bedCoverageEnd = 0.0
+    private var servedCachedShardIndexes: Set<Int> = []
+    private var knownCacheMissShardIndexes: Set<Int> = []
 
     public init(
         dependencies: AudioPipelineDependencies,
-        queueCapacity: Int = 22
+        queueCapacity: Int = 100
     ) {
         precondition(queueCapacity > 0)
         self.dependencies = dependencies
@@ -183,6 +199,8 @@ public actor AudioPipeline {
         chineseCoverageEnd = request.mediaTime
         bedCoverageEnd = request.mediaTime
         maximumDecodedQueueDepth = 0
+        servedCachedShardIndexes.removeAll(keepingCapacity: true)
+        knownCacheMissShardIndexes.removeAll(keepingCapacity: true)
         await dependencies.setDubbingMode(.chinese)
 
         let queue = BoundedPipelineQueue<DecodedWork>(capacity: queueCapacity)
@@ -195,18 +213,25 @@ public actor AudioPipeline {
         let dependencies = self.dependencies
         let producer = Task { [weak self] in
             do {
-                for try await block in dependencies.decode(request) {
-                    guard !Task.isCancelled else { break }
-                    guard block.generationID == request.generationID else { continue }
-                    let shardIndex = max(
-                        0,
-                        Int(floor(block.range.lowerBound / AudioCache.shardDurationSeconds))
-                    )
-                    let enqueued = await queue.send(.init(
-                        shardIndex: shardIndex,
-                        block: block
-                    ))
-                    guard enqueued else { break }
+                if let produce = dependencies.produce {
+                    try await produce(request) { block in
+                        guard !Task.isCancelled else { return false }
+                        guard block.generationID == request.generationID else {
+                            return true
+                        }
+                        return await queue.send(Self.decodedWork(for: block))
+                    }
+                } else if let decode = dependencies.decode {
+                    for try await block in decode(request) {
+                        guard !Task.isCancelled else { break }
+                        guard block.generationID == request.generationID else {
+                            continue
+                        }
+                        let enqueued = await queue.send(
+                            Self.decodedWork(for: block)
+                        )
+                        guard enqueued else { break }
+                    }
                 }
             } catch {
                 await self?.recordFailure(
@@ -220,12 +245,27 @@ public actor AudioPipeline {
             while !Task.isCancelled, let work = await queue.next() {
                 await self?.process(work, generationID: request.generationID)
             }
+            if !Task.isCancelled {
+                await self?.finishRendering(generationID: request.generationID)
+            }
             let depth = await queue.maximumObservedDepth()
             await self?.recordQueueDepth(depth, generationID: request.generationID)
             await self?.recordFinished(generationID: request.generationID)
         }
         run?.producer = producer
         run?.consumer = consumer
+    }
+
+    private nonisolated static func decodedWork(
+        for block: PCMBlock
+    ) -> DecodedWork {
+        let shardIndex = max(
+            0,
+            Int(floor(
+                block.range.lowerBound / AudioCache.shardDurationSeconds
+            ))
+        )
+        return DecodedWork(shardIndex: shardIndex, block: block)
     }
 
     public func seek(_ anchor: MediaAnchor) async throws {
@@ -290,45 +330,45 @@ public actor AudioPipeline {
 
     private func process(_ work: DecodedWork, generationID: UInt64) async {
         guard isCurrent(generationID) else { return }
-        do {
-            if let cached = try await dependencies.readCached(
-                work.shardIndex,
-                generationID
-            ) {
-                guard
-                    isCurrent(generationID),
-                    cached.generationID == generationID
-                else { return }
-                try await commit(
+        if servedCachedShardIndexes.contains(work.shardIndex) {
+            return
+        }
+        if !knownCacheMissShardIndexes.contains(work.shardIndex) {
+            do {
+                if let cached = try await dependencies.readCached(
+                    work.shardIndex,
+                    generationID
+                ),
+                   let playable = playableCachedBlock(
                     cached,
-                    shardIndex: work.shardIndex,
-                    rendered: nil,
-                    generationID: generationID
-                )
-                return
+                    decoded: work.block
+                   )
+                {
+                    guard isCurrent(generationID) else { return }
+                    servedCachedShardIndexes.insert(work.shardIndex)
+                    try await commit(
+                        playable,
+                        shardIndex: work.shardIndex,
+                        rendered: nil,
+                        generationID: generationID
+                    )
+                    return
+                }
+                knownCacheMissShardIndexes.insert(work.shardIndex)
+            } catch {
+                knownCacheMissShardIndexes.insert(work.shardIndex)
+                guard isCurrent(generationID) else { return }
             }
-        } catch {
-            guard isCurrent(generationID) else { return }
         }
 
         do {
-            let rendered = try await dependencies.render(
+            guard let rendered = try await dependencies.render(
                 work.block,
                 work.shardIndex
-            )
+            ) else { return }
             guard isCurrent(generationID) else { return }
-            try validate(rendered, generationID: generationID)
-            do {
-                try await dependencies.writeCached(work.shardIndex, rendered.block)
-            } catch {
-                // Cache failures invalidate only the affected shard. Playback and
-                // translation health remain independent.
-            }
-            guard isCurrent(generationID) else { return }
-            try await commit(
-                rendered.block,
-                shardIndex: work.shardIndex,
-                rendered: rendered,
+            try await persistAndCommit(
+                rendered,
                 generationID: generationID
             )
         } catch is CancellationError {
@@ -336,6 +376,78 @@ public actor AudioPipeline {
         } catch {
             recordFailure(generationID: generationID, error: .translationUnavailable)
         }
+    }
+
+    private func finishRendering(generationID: UInt64) async {
+        guard isCurrent(generationID) else { return }
+        do {
+            let rendered = try await dependencies.finishRendering(generationID)
+            for result in rendered {
+                guard isCurrent(generationID) else { return }
+                try await persistAndCommit(result, generationID: generationID)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            recordFailure(generationID: generationID, error: .translationUnavailable)
+        }
+    }
+
+    private func persistAndCommit(
+        _ rendered: AudioPipelineRenderResult,
+        generationID: UInt64
+    ) async throws {
+        try validate(rendered, generationID: generationID)
+        let shardIndex = max(
+            0,
+            Int(floor(
+                rendered.block.range.lowerBound / AudioCache.shardDurationSeconds
+            ))
+        )
+        do {
+            try await dependencies.writeCached(shardIndex, rendered.block)
+        } catch {
+            // Cache failures invalidate only the affected shard. Playback and
+            // translation health remain independent.
+        }
+        guard isCurrent(generationID) else { return }
+        try await commit(
+            rendered.block,
+            shardIndex: shardIndex,
+            rendered: rendered,
+            generationID: generationID
+        )
+    }
+
+    private func playableCachedBlock(
+        _ cached: PCMBlock,
+        decoded: PCMBlock
+    ) -> PCMBlock? {
+        guard
+            let request = run?.request,
+            cached.generationID == request.generationID,
+            cached.range.lowerBound <= decoded.range.lowerBound,
+            cached.range.upperBound > decoded.range.lowerBound
+        else { return nil }
+        let playableStart = max(request.mediaTime, cached.range.lowerBound)
+        guard playableStart < cached.range.upperBound else { return nil }
+        if playableStart == cached.range.lowerBound {
+            return cached
+        }
+        let frameOffset = Int(
+            ((playableStart - cached.range.lowerBound) * 48_000).rounded()
+        )
+        guard
+            frameOffset >= 0,
+            frameOffset < cached.frameCount,
+            cached.samples.count == cached.frameCount * 2
+        else { return nil }
+        let exactStart = cached.range.lowerBound + Double(frameOffset) / 48_000
+        return PCMBlock(
+            samples: Array(cached.samples[(frameOffset * 2)...]),
+            range: exactStart..<cached.range.upperBound,
+            generationID: cached.generationID
+        )
     }
 
     private func commit(

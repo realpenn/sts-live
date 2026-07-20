@@ -14,43 +14,23 @@ enum LiveDependencyFactory {
             rootURL: dataRootURL.appendingPathComponent("cache", isDirectory: true)
         )
         let output = try ProductionAudioOutput()
-        let decoder = FFmpegDecoder(
-            blockFrames: Int(AudioCache.shardDurationSeconds * 48_000)
-        )
+        let decoder = FFmpegDecoder(blockFrames: Int(
+            DependencyContainer.decodedBlockDurationSeconds * 48_000
+        ))
 
         return DependencyContainer(pipelineDependencies: .init(
-            decode: { request in
-                let source = decoder.decode(
+            produce: { request, consume in
+                try await cache.prepare(request)
+                try await processor.prepare(
+                    generationID: request.generationID
+                )
+                try await decoder.produce(
                     file: URL(fileURLWithPath: request.filePath),
                     trackID: request.trackID,
                     start: request.mediaTime,
-                    generationID: request.generationID
+                    generationID: request.generationID,
+                    consume: consume
                 )
-                return AsyncThrowingStream { continuation in
-                    let task = Task {
-                        do {
-                            try await cache.prepare(request)
-                            try await processor.prepare(generationID: request.generationID)
-                            for try await block in source {
-                                guard !Task.isCancelled else { return }
-                                switch continuation.yield(block) {
-                                case .enqueued:
-                                    break
-                                case .dropped, .terminated:
-                                    return
-                                @unknown default:
-                                    return
-                                }
-                            }
-                            continuation.finish()
-                        } catch {
-                            continuation.finish(throwing: error)
-                        }
-                    }
-                    continuation.onTermination = { @Sendable _ in
-                        task.cancel()
-                    }
-                }
             },
             readCached: { shardIndex, generationID in
                 try await cache.read(
@@ -60,6 +40,9 @@ enum LiveDependencyFactory {
             },
             render: { block, _ in
                 try await processor.render(block)
+            },
+            finishRendering: { generationID in
+                try await processor.finish(generationID: generationID)
             },
             writeCached: { shardIndex, block in
                 try await cache.write(shardIndex: shardIndex, block: block)
@@ -130,11 +113,18 @@ private actor LazyProductionDubbingProcessor {
         try await processor.prepare(generationID: generationID)
     }
 
-    func render(_ block: PCMBlock) async throws -> AudioPipelineRenderResult {
+    func render(_ block: PCMBlock) async throws -> AudioPipelineRenderResult? {
         guard let processor else {
             throw ProductionPipelineError.modelUnavailable("audio pipeline")
         }
         return try await processor.render(block)
+    }
+
+    func finish(
+        generationID: UInt64
+    ) async throws -> [AudioPipelineRenderResult] {
+        guard let processor else { return [] }
+        return try await processor.finish(generationID: generationID)
     }
 
     func cancel(generationID: UInt64) async {
@@ -175,6 +165,7 @@ private actor ProductionDubbingProcessor {
     private var eventTask: Task<Void, Never>?
     private var generationID: UInt64?
     private var nextSegmentID: UInt64 = 0
+    private var pendingDecodedBlocks: [PCMBlock] = []
 
     init(
         separator: any SeparatorBackend,
@@ -198,6 +189,7 @@ private actor ProductionDubbingProcessor {
         await vad.reset(generationID: generationID)
         mixer.reset()
         nextSegmentID = 0
+        pendingDecodedBlocks.removeAll(keepingCapacity: true)
         engine = nil
         eventMailbox = nil
         self.generationID = generationID
@@ -215,14 +207,55 @@ private actor ProductionDubbingProcessor {
         eventMailbox = nil
         self.generationID = nil
         nextSegmentID = 0
+        pendingDecodedBlocks.removeAll(keepingCapacity: true)
         mixer.reset()
         await vad.reset()
     }
 
-    func render(_ decoded: PCMBlock) async throws -> AudioPipelineRenderResult {
+    func render(_ decoded: PCMBlock) async throws -> AudioPipelineRenderResult? {
         guard generationID == decoded.generationID else {
             throw TranslationEngineError.generationMismatch
         }
+        if let first = pendingDecodedBlocks.first {
+            let pendingShard = Int(
+                floor(first.range.lowerBound / AudioCache.shardDurationSeconds)
+            )
+            let decodedShard = Int(
+                floor(decoded.range.lowerBound / AudioCache.shardDurationSeconds)
+            )
+            if decodedShard != pendingShard {
+                let shard = try combinePendingDecodedBlocks()
+                pendingDecodedBlocks = [decoded]
+                return try await renderShard(shard)
+            }
+        }
+        pendingDecodedBlocks.append(decoded)
+        guard
+            let first = pendingDecodedBlocks.first,
+            decoded.range.upperBound - first.range.lowerBound
+                >= AudioCache.shardDurationSeconds - 1.0 / 48_000
+        else {
+            return nil
+        }
+        let shard = try combinePendingDecodedBlocks()
+        pendingDecodedBlocks.removeAll(keepingCapacity: true)
+        return try await renderShard(shard)
+    }
+
+    func finish(
+        generationID: UInt64
+    ) async throws -> [AudioPipelineRenderResult] {
+        guard self.generationID == generationID,
+              !pendingDecodedBlocks.isEmpty
+        else { return [] }
+        let shard = try combinePendingDecodedBlocks()
+        pendingDecodedBlocks.removeAll(keepingCapacity: true)
+        return [try await renderShard(shard)]
+    }
+
+    private func renderShard(
+        _ decoded: PCMBlock
+    ) async throws -> AudioPipelineRenderResult {
         let separated = try await separator.separate(decoded)
         guard
             separated.generationID == decoded.generationID,
@@ -289,6 +322,32 @@ private actor ProductionDubbingProcessor {
             separated: separated,
             routed: routed,
             chinese: placements
+        )
+    }
+
+    private func combinePendingDecodedBlocks() throws -> PCMBlock {
+        guard let first = pendingDecodedBlocks.first,
+              let last = pendingDecodedBlocks.last
+        else {
+            throw ProductionPipelineError.invalidSeparatedAudio
+        }
+        var previousEnd = first.range.lowerBound
+        var samples: [Float] = []
+        for block in pendingDecodedBlocks {
+            guard
+                block.generationID == first.generationID,
+                abs(block.range.lowerBound - previousEnd) <= 1.0 / 48_000,
+                block.samples.count == block.frameCount * 2
+            else {
+                throw ProductionPipelineError.invalidSeparatedAudio
+            }
+            samples.append(contentsOf: block.samples)
+            previousEnd = block.range.upperBound
+        }
+        return PCMBlock(
+            samples: samples,
+            range: first.range.lowerBound..<last.range.upperBound,
+            generationID: first.generationID
         )
     }
 
@@ -649,6 +708,7 @@ private actor ProductionAudioCacheStore {
     private let rootURL: URL
     private var cache: AudioCache?
     private var generationID: UInt64?
+    private var mediaDuration: Double?
 
     init(rootURL: URL) {
         self.rootURL = rootURL
@@ -721,6 +781,7 @@ private actor ProductionAudioCacheStore {
             activeGenerationID: request.generationID
         )
         generationID = request.generationID
+        mediaDuration = result.duration
     }
 
     func read(shardIndex: Int, generationID: UInt64) async throws -> PCMBlock? {
@@ -733,10 +794,20 @@ private actor ProductionAudioCacheStore {
             throw AudioCacheError.staleGeneration
         }
         let duration = block.range.upperBound - block.range.lowerBound
+        let expectedStart = Double(shardIndex) * AudioCache.shardDurationSeconds
+        let tolerance = 1.0 / 48_000
+        guard abs(block.range.lowerBound - expectedStart) <= tolerance else {
+            return
+        }
         let extent: AudioCacheShardExtent =
-            abs(duration - AudioCache.shardDurationSeconds) <= 1.0 / 48_000
+            abs(duration - AudioCache.shardDurationSeconds) <= tolerance
                 ? .fullWindow
                 : .terminal
+        if extent == .terminal {
+            guard let mediaDuration,
+                  abs(block.range.upperBound - mediaDuration) <= tolerance
+            else { return }
+        }
         try await cache.write(
             shard: shardIndex,
             block: block,
@@ -748,6 +819,7 @@ private actor ProductionAudioCacheStore {
         guard self.generationID == generationID else { return }
         cache = nil
         self.generationID = nil
+        mediaDuration = nil
     }
 }
 

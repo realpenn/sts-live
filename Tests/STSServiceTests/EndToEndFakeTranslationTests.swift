@@ -42,7 +42,7 @@ struct EndToEndFakeTranslationTests {
     }
 
     @Test
-    func cacheHitSkipsRenderingAndPlaysCurrentGeneration() async throws {
+    func cacheHitSkipsEveryDecodedBlockInShardAndPlaysOnce() async throws {
         let streams = ControlledDecodeStreams()
         let recorder = PipelineRecorder()
         await recorder.setCacheHit(block(generationID: 7, range: 12..<20))
@@ -55,10 +55,15 @@ struct EndToEndFakeTranslationTests {
         )
 
         try await pipeline.start(open(generationID: 7, mediaTime: 12))
+        var events = pipeline.events.makeAsyncIterator()
         await streams.waitUntilOpened(generationID: 7)
-        streams.yield(block(generationID: 7, range: 12..<20), generationID: 7)
+        streams.yield(block(generationID: 7, range: 12..<12.1), generationID: 7)
+        streams.yield(block(generationID: 7, range: 12.1..<12.2), generationID: 7)
+        streams.yield(block(generationID: 7, range: 12.2..<12.3), generationID: 7)
         streams.finish(generationID: 7)
-        await recorder.waitForPlayedCount(1)
+        while let event = await events.next() {
+            if event == .finished(generationID: 7) { break }
+        }
 
         #expect(await recorder.renderCount == 0)
         #expect(await recorder.cacheWriteCount == 0)
@@ -99,6 +104,68 @@ struct EndToEndFakeTranslationTests {
         await pipeline.stop()
     }
 
+    @Test
+    func directProducerWaitsWhenDecodedQueueReachesCapacity() async throws {
+        let probe = DirectProducerProbe(blockCount: 8)
+        let recorder = PipelineRecorder()
+        let renderer = ControlledRenderer(blockedGenerationID: 11)
+        let pipeline = AudioPipeline(
+            dependencies: AudioPipelineDependencies(
+                produce: { request, consume in
+                    await probe.run(request: request, consume: consume)
+                },
+                readCached: { _, generationID in
+                    await recorder.readCache(generationID: generationID)
+                },
+                render: { decoded, shardIndex in
+                    await recorder.recordRender()
+                    return try await renderer.render(
+                        decoded,
+                        shardIndex: shardIndex
+                    )
+                },
+                writeCached: { _, rendered in
+                    await recorder.recordCached(rendered)
+                },
+                play: { rendered in
+                    await recorder.recordPlayed(rendered)
+                },
+                cancelGeneration: { generationID in
+                    await recorder.recordCancelled(generationID)
+                },
+                setDubbingMode: { mode in
+                    await recorder.recordMode(mode)
+                }
+            ),
+            queueCapacity: 2
+        )
+
+        try await pipeline.start(open(generationID: 11, mediaTime: 0))
+        await renderer.waitUntilBlockedRenderStarts()
+        await probe.waitForAttemptCount(4)
+
+        #expect(await probe.acceptedCount == 3)
+        #expect(await pipeline.statistics().maximumDecodedQueueDepth == 2)
+
+        await pipeline.stop()
+        await probe.waitUntilFinished()
+        await renderer.releaseBlockedRender()
+    }
+
+    @Test
+    func defaultQueueBudgetTracksTargetPlusTwoSeconds() {
+        let container = DependencyContainer(
+            pipelineDependencies: dependencies(
+                streams: ControlledDecodeStreams(),
+                recorder: PipelineRecorder(),
+                renderer: ControlledRenderer()
+            ),
+            targetBufferSeconds: 12
+        )
+
+        #expect(container.queueCapacity == 140)
+    }
+
     private func dependencies(
         streams: ControlledDecodeStreams,
         recorder: PipelineRecorder,
@@ -128,6 +195,63 @@ struct EndToEndFakeTranslationTests {
                 await recorder.recordMode(mode)
             }
         )
+    }
+}
+
+private actor DirectProducerProbe {
+    private let blockCount: Int
+    private var attempts = 0
+    private(set) var acceptedCount = 0
+    private var attemptWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var finishWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isFinished = false
+
+    init(blockCount: Int) {
+        self.blockCount = blockCount
+    }
+
+    func run(
+        request: SessionOpen,
+        consume: @escaping @Sendable (PCMBlock) async -> Bool
+    ) async {
+        for index in 0..<blockCount {
+            attempts += 1
+            resumeAttemptWaiters()
+            let accepted = await consume(block(
+                generationID: request.generationID,
+                range: Double(index)..<Double(index + 1)
+            ))
+            guard accepted else { break }
+            acceptedCount += 1
+        }
+        isFinished = true
+        let waiters = finishWaiters
+        finishWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func waitForAttemptCount(_ count: Int) async {
+        guard attempts < count else { return }
+        await withCheckedContinuation { continuation in
+            attemptWaiters.append((count, continuation))
+        }
+    }
+
+    func waitUntilFinished() async {
+        guard !isFinished else { return }
+        await withCheckedContinuation { finishWaiters.append($0) }
+    }
+
+    private func resumeAttemptWaiters() {
+        var pending: [(Int, CheckedContinuation<Void, Never>)] = []
+        for waiter in attemptWaiters {
+            if attempts >= waiter.0 {
+                waiter.1.resume()
+            } else {
+                pending.append(waiter)
+            }
+        }
+        attemptWaiters = pending
     }
 }
 
