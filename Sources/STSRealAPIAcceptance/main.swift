@@ -48,7 +48,7 @@ enum STSRealAPIAcceptanceMain {
             }
         }
 
-        do {
+        let operation: () async throws -> Void = {
             try await session.open(configuration)
             await observation.recordEphemeralTokenSuccess()
 
@@ -144,16 +144,42 @@ enum STSRealAPIAcceptanceMain {
             guard report.status == "PASS" else {
                 throw RealAPIAcceptanceError.acceptanceChecksFailed
             }
-        } catch {
-            let originalError = error
-            await session.close()
-            collector.cancel()
-            _ = try? await writeReport(
+        }
+
+        do {
+            try await withFailureReport(
                 mode: options.mode,
                 durationSeconds: options.durationSeconds,
                 configuration: configuration,
                 observation: observation,
-                to: options.report,
+                reportURL: options.report,
+                operation: operation
+            )
+        } catch {
+            await session.close()
+            collector.cancel()
+            throw error
+        }
+    }
+
+    static func withFailureReport(
+        mode: AcceptanceMode,
+        durationSeconds: Int,
+        configuration: TranslationConfiguration,
+        observation: RealAPIObservation,
+        reportURL: URL,
+        operation: () async throws -> Void
+    ) async throws {
+        do {
+            try await operation()
+        } catch {
+            let originalError = error
+            _ = try? await writeReport(
+                mode: mode,
+                durationSeconds: durationSeconds,
+                configuration: configuration,
+                observation: observation,
+                to: reportURL,
                 forceFailure: true
             )
             throw originalError
@@ -410,7 +436,7 @@ private struct AcceptanceOptions {
     }
 }
 
-private actor RealAPIObservation {
+actor RealAPIObservation {
     private let generationID: UInt64
     private let sourceSegmentID: UInt64
     private let sourceMediaRange: Range<Double>
