@@ -139,6 +139,10 @@ public actor GeminiLiveEngine: TranslationEngine {
         resumeHandoffWaiters()
     }
 
+    fileprivate func currentEmittedEventCount() -> UInt64 {
+        emittedEventCount
+    }
+
     public func sendAudio(_ chunk: TranslationInput) async throws {
         guard let configuration, let connection else {
             throw TranslationEngineError.notOpen
@@ -685,6 +689,9 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
         )
         return TranslationEngineCandidate(
             engine: engine,
+            currentEmittedEventCount: {
+                await engine.currentEmittedEventCount()
+            },
             prepareForPromotion: { sequence in
                 await promotion.prepare(afterResponseSequence: sequence)
             },

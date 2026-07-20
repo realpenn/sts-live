@@ -36,15 +36,18 @@ public struct TranslationHandoffWatermark: Equatable, Sendable {
 
 public struct TranslationEngineCandidate: Sendable {
     let engine: any TranslationEngine
+    private let emittedEventCountProvider: @Sendable () async -> UInt64
     private let preparation: CandidatePreparation
 
     public init(
         engine: any TranslationEngine,
+        currentEmittedEventCount: @escaping @Sendable () async -> UInt64,
         prepareForPromotion: @escaping @Sendable (UInt64) async -> TranslationHandoffWatermark,
         commitPromotion: @escaping @Sendable () async -> Void = {},
         cancelPromotion: @escaping @Sendable () async -> Void = {}
     ) {
         self.engine = engine
+        emittedEventCountProvider = currentEmittedEventCount
         preparation = CandidatePreparation(
             prepare: prepareForPromotion,
             commit: commitPromotion,
@@ -64,6 +67,10 @@ public struct TranslationEngineCandidate: Sendable {
 
     func cancelPromotion() async {
         await preparation.cancel()
+    }
+
+    func currentEmittedEventCount() async -> UInt64 {
+        await emittedEventCountProvider()
     }
 }
 
@@ -135,6 +142,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     private var highestResponseSequence: UInt64 = 0
     private var highestCompletedResponseSequence: UInt64 = 0
     private var receivedEventCount: UInt64 = 0
+    private var processedEventCount: UInt64 = 0
     private var currentSequenceEvents: [TranslationEvent] = []
     private var pendingResponseEvents: [UInt64: [TranslationEvent]] = [:]
 
@@ -143,6 +151,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     private var promotionWaiters: [CheckedContinuation<Void, Never>] = []
     private var sendDrainWaiters: [CheckedContinuation<Void, Never>] = []
     private var handoffDrainWaiters: [HandoffDrainWaiter] = []
+    private var candidateDrainWaiters: [CandidateDrainWaiter] = []
 
     public init(
         factory: any TranslationEngineFactory,
@@ -195,6 +204,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         highestResponseSequence = 0
         highestCompletedResponseSequence = 0
         receivedEventCount = 0
+        processedEventCount = 0
         currentSequenceEvents.removeAll(keepingCapacity: true)
         pendingResponseEvents.removeAll(keepingCapacity: true)
         latestHandle = nil
@@ -353,9 +363,13 @@ public actor ResilientTranslationSession: TranslationEngine {
         pendingResponseEvents.removeAll()
         highestCompletedResponseSequence = 0
         receivedEventCount = 0
+        processedEventCount = 0
         let drainWaiters = handoffDrainWaiters
         handoffDrainWaiters.removeAll()
         drainWaiters.forEach { $0.continuation.resume() }
+        let candidateWaiters = candidateDrainWaiters
+        candidateDrainWaiters.removeAll()
+        candidateWaiters.forEach { $0.continuation.resume() }
         if let closing { await closing.candidate.engine.close() }
         if let generationID {
             continuation.yield(.session(generationID: generationID, .closed))
@@ -473,7 +487,20 @@ public actor ResilientTranslationSession: TranslationEngine {
         if let old {
             eventTasks.removeValue(forKey: old.id)?.cancel()
             await old.candidate.engine.close()
+            guard
+                lifecycle == expectedLifecycle,
+                configuration != nil,
+                active?.id == connection.id
+            else {
+                throw TranslationEngineError.setupRejected
+            }
             unhealthyConnectionIDs.remove(old.id)
+            let emittedEventCount = await candidate.currentEmittedEventCount()
+            await waitForCandidateDrain(
+                connectionID: connection.id,
+                throughEmittedEventCount: emittedEventCount,
+                lifecycle: expectedLifecycle
+            )
             guard
                 lifecycle == expectedLifecycle,
                 configuration != nil,
@@ -543,6 +570,9 @@ public actor ResilientTranslationSession: TranslationEngine {
             resumeHandoffDrainWaiters(for: connectionID)
         }
         defer {
+            if lifecycle == expectedLifecycle {
+                processedEventCount &+= 1
+            }
             if
                 !countsAtAcceptance,
                 lifecycle == expectedLifecycle,
@@ -551,6 +581,7 @@ public actor ResilientTranslationSession: TranslationEngine {
                 receivedEventCount &+= 1
             }
             resumeHandoffDrainWaiters(for: connectionID)
+            resumeCandidateDrainWaiters()
         }
 
         switch event {
@@ -1050,6 +1081,35 @@ public actor ResilientTranslationSession: TranslationEngine {
         }
     }
 
+    private func waitForCandidateDrain(
+        connectionID: UInt64,
+        throughEmittedEventCount emittedEventCount: UInt64,
+        lifecycle expectedLifecycle: UInt64
+    ) async {
+        guard
+            lifecycle == expectedLifecycle,
+            configuration != nil,
+            active?.id == connectionID,
+            processedEventCount < emittedEventCount
+        else { return }
+        await withCheckedContinuation { continuation in
+            candidateDrainWaiters.append(CandidateDrainWaiter(
+                emittedEventCount: emittedEventCount,
+                continuation: continuation
+            ))
+        }
+    }
+
+    private func resumeCandidateDrainWaiters() {
+        let ready = candidateDrainWaiters.filter {
+            processedEventCount >= $0.emittedEventCount
+        }
+        candidateDrainWaiters.removeAll {
+            processedEventCount >= $0.emittedEventCount
+        }
+        ready.forEach { $0.continuation.resume() }
+    }
+
     private func resumeHandoffDrainWaiters(for connectionID: UInt64) {
         let ready = handoffDrainWaiters.filter {
             $0.connectionID == connectionID
@@ -1145,6 +1205,11 @@ private struct StoredResumeHandle: Equatable, Sendable {
 private struct HandoffDrainWaiter: Sendable {
     let connectionID: UInt64
     let watermark: TranslationHandoffWatermark
+    let continuation: CheckedContinuation<Void, Never>
+}
+
+private struct CandidateDrainWaiter: Sendable {
+    let emittedEventCount: UInt64
     let continuation: CheckedContinuation<Void, Never>
 }
 
