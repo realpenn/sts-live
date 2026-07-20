@@ -32,9 +32,14 @@ if grep -Eiq 'LaunchAgents|launchctl|Login Item|curl|wget' <<<"$dry_run"; then
 fi
 
 credential_fixture="$(printf '%s%s' 'AIza' '1234567890abcdefghijklmnop')"
-mkdir -p "$TMP/scan-safe" "$TMP/scan-secret"
+mkdir -p \
+  "$TMP/scan-safe/.superpowers/sdd" \
+  "$TMP/scan-safe/.omo/evidence" \
+  "$TMP/scan-secret"
 printf 'ordinary diagnostic line\n' >"$TMP/scan-safe/app.log"
 printf '%s\n' "$credential_fixture" >"$TMP/scan-safe/.env"
+printf '%s\n' "$credential_fixture" >"$TMP/scan-safe/.superpowers/sdd/review.diff"
+printf '%s\n' "$credential_fixture" >"$TMP/scan-safe/.omo/evidence/review.md"
 "$ROOT/scripts/security-scan.sh" "$TMP/scan-safe"
 
 printf '%s\n' "$credential_fixture" >"$TMP/scan-secret/leak.log"

@@ -29,6 +29,8 @@ scan_pattern() {
   if output="$(rg -I --files-with-matches --hidden --no-ignore \
       --glob '!.git/**' \
       --glob '!.build/**' \
+      --glob '!**/.superpowers/**' \
+      --glob '!**/.omo/**' \
       --glob '!node_modules/**' \
       --glob '!.env' \
       --glob '!*.caf' \

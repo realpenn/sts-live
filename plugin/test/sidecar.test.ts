@@ -80,7 +80,7 @@ describe("SidecarManager", () => {
     const logs: string[] = [];
     const utils = utilities({
       exec: vi.fn(async () => {
-        throw new Error("Authorization: Bearer configure-secret");
+        throw new Error("Authorization: Bearer config-secret");
       }),
     });
     const manager = new SidecarManager({
