@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -7,11 +7,11 @@ SOURCES="$ROOT/.artifacts/audio-fixture-sources"
 FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
 
 if [[ ! -x "$FFMPEG" ]]; then
-  print -u2 "error: FFmpeg is not executable at $FFMPEG"
+  printf 'error: FFmpeg is not executable at %s\n' "$FFMPEG" >&2
   exit 1
 fi
 if ! command -v say >/dev/null 2>&1; then
-  print -u2 "error: macOS say command is unavailable"
+  printf 'error: macOS say command is unavailable\n' >&2
   exit 1
 fi
 
@@ -103,4 +103,4 @@ render_bed dialogue-over-dense-score \
   "aevalsrc=0.11*(sin(2*PI*196*t)+sin(2*PI*246.94*t)+sin(2*PI*293.66*t)+sin(2*PI*440*t))/4:s=48000:d=8"
 mix_case dialogue-over-dense-score
 
-print "Generated six 8-second benchmark cases under $OUTPUT"
+printf 'Generated six 8-second benchmark cases under %s\n' "$OUTPUT"

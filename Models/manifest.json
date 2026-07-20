@@ -35,6 +35,8 @@
       "kind": "yamnet_coreml",
       "weights": "yamnet.h5",
       "output": "YAMNet.mlpackage",
+      "output_sha256": "7a4cf4f944d8f9cc31cecd891abac462ca3d391291192c06a24eb8d7d99820d2",
+      "output_sha256_algorithm": "sha256(relative_path_nul_file_sha256)",
       "coremltools_version": "9.0",
       "tensorflow_version": "2.21.0",
       "precision": "float32",

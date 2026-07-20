@@ -18,6 +18,7 @@
   },
   "permissions": [
     "file-system",
+    "network-request",
     "show-osd",
     "show-alert"
   ],
