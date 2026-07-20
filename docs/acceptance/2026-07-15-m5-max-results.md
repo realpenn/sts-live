@@ -17,13 +17,13 @@
 
 根据现有自动化和本机资格测试结果，离线验收已通过，分离、路由、时间线、90分钟等效会话、代次隔离、缓存回看、内存和凭据扫描均满足书面门槛。
 
-当前首版发布门禁仍为“阻断”。原因有二：一是本机 Keychain 未配置 Gemini API Key，真实 API 冒烟和90分钟长片抽验均未运行；二是安静对白等六类端到端中文配音样片尚未完成人工听审。Task 9 已确认的“6/6通过”仅对应声源分离器听审，不作为本次端到端配音听审结论。
+本机 Keychain 凭据已配置，首轮3分钟真实 API 连通性冒烟已通过，且验证期间未再出现密码输入提示。代码审查后，冒烟门禁新增“完成边界已观察”和“源片段绑定有效”两项检查，修订后的严格门禁尚未再次触发付费运行。当前首版发布门禁仍为“阻断”，剩余原因有三：一是严格3分钟冒烟需复跑；二是90分钟真实 API 长片抽验缺少不少于90分钟的本地媒体，且尚未进行单次费用确认；三是安静对白等六类端到端中文配音样片尚未完成人工听审。Task 9 已确认的“6/6通过”仅对应声源分离器听审，不作为本次端到端配音听审结论。
 
 | 验收项 | 当前状态 | 发布门槛 | 结论 |
 |---|---:|---:|---|
 | 离线自动化验收 | PASS | 全部指标达标 | 通过 |
-| 真实 API 冒烟 | NOT_RUN_MISSING_USER_CREDENTIAL | 已配置时通过；未配置时如实记录 | 已记录，未运行 |
-| 真实 API 90分钟长测 | NOT_RUN_MISSING_USER_CREDENTIAL | 必须在交互确认费用后通过 | 阻断 |
+| 真实 API 冒烟 | PASS_CONNECTIVITY_PENDING_STRICT_RERUN | 修订后门禁须同时观察完成边界及有效源片段绑定 | 阻断 |
+| 真实 API 90分钟长测 | NOT_RUN_MISSING_LONG_MEDIA | 本地媒体就绪并在交互确认费用后通过 | 阻断 |
 | 端到端主观听审 | PENDING（0/6） | 6/6通过 | 阻断 |
 | 最终回归与发布 | BLOCKED | 上述必达项完成后执行 | 暂不转 Ready |
 
@@ -76,12 +76,20 @@ scripts/run-acceptance.sh \
 
 ## 四、真实 API 验收记录
 
-2026年7月20日仅查询固定 Keychain 条目是否存在，查询未使用 `security ... -w`，未读取、输出或复制 API Key。当前条目不存在，结果如下：
+2026年7月20日在沙箱外确认固定 Keychain 条目存在，查询未使用 `security ... -w`，未读取、输出或复制 API Key。其后执行首轮3分钟真实 API 冒烟，脚本仅通过 Keychain 读取凭据，运行期间未出现密码输入提示。首轮机器报告返回 `status=PASS`，12项连通性及资源检查全部通过。
 
-| 项目 | 结果 | 后续动作 |
+| 项目 | 实测结果 | 结论 |
 |---|---|---|
-| 3分钟真实 API 冒烟 | `NOT_RUN_MISSING_USER_CREDENTIAL` | 用户通过 IINA 安全输入框配置 Key 后运行 |
-| 90分钟真实 API 长片 | `NOT_RUN_MISSING_USER_CREDENTIAL` | 配置 Key 后，在脚本交互中明确确认费用再运行 |
+| 模型与翻译方向 | 模型有效，日文转简体中文方向有效 | PASS |
+| 输入与输出格式 | 输入为16 kHz单声道S16LE；输出为24 kHz单声道S16LE | PASS |
+| 转写与音频输出 | 输入转写1112条、输出转写1111条、音频输出1112条 | PASS |
+| 故障与协议 | 总故障、断连故障、限流故障、协议违规和无效PCM均为0 | PASS |
+| 恢复与代次隔离 | 完成1次恢复连接，序列连续，未接收旧代次输出 | PASS |
+| 资源占用 | 稳定工作集上界46,563,328字节；峰值20,939,520字节 | PASS |
+| 运行时间 | 目标180秒，实际墙钟205.14秒 | PASS |
+| 90分钟真实 API 长片 | 本地默认媒体不存在，`STS_REAL_API_LONG_MEDIA` 未配置，未触发付费运行 | 阻断 |
+
+首轮连续翻译模式以音频输出、转写、故障、序列连续性和恢复连接作为可用性判据。Gemini Live Translation 为连续流式处理，服务器未返回逐轮 `turnComplete`，首轮报告记录 `completed_response_count=0`。该结果可证明连通性，但不足以证明修订后的完成边界和源片段绑定门禁，因此不作为最终发布证据。修订版 runner 将在 `endStream` 后等待客户端安静期完成，要求完成序列为 `[1]`，并核对全部输出属于同一受测源片段；相关并发、零输出和连接切换路径已由确定性单元测试覆盖，真实 API 仍需复跑。
 
 长测不得通过环境变量、命令行参数或其他文件获取凭据，也不得以用户对一般实施步骤的预授权替代脚本内费用确认。实际执行命令为：
 
@@ -112,12 +120,13 @@ scripts/run-acceptance.sh \
 
 | 序号 | 工作事项 | 前置条件 | 完成标志 |
 |---:|---|---|---|
-| 1 | 配置 Gemini API Key | 用户在 IINA 安全输入框操作 | 固定 Keychain 条目存在 |
-| 2 | 执行3分钟真实 API 冒烟 | 已配置 Key；本机网络可用 | 模型、方向、PCM、短期令牌、转写和恢复全部通过 |
-| 3 | 执行90分钟真实 API 长片 | 用户在脚本中确认费用；`STS_REAL_API_LONG_MEDIA` 指向不少于90分钟的本地媒体 | 机器报告 `status=PASS` |
-| 4 | 完成六类端到端听审 | 真实链路可运行；固定样片就绪 | 本节逐项填写并达到6/6通过 |
-| 5 | 执行最终回归 | 前四项完成 | `scripts/run-acceptance.sh --mode final` 返回 PASS |
-| 6 | 提交并更新 PR | 最终回归通过 | 提交验收记录，PR 转 Ready 后合并 |
+| 1 | 配置 Gemini API Key | 用户在 IINA 安全输入框操作 | 已完成：固定 Keychain 条目存在 |
+| 2 | 复跑修订版3分钟真实 API 冒烟 | 已配置 Key；本机网络可用 | 完成边界、源片段绑定及其余检查全部通过 |
+| 3 | 准备90分钟长片媒体 | `STS_REAL_API_LONG_MEDIA` 指向不少于90分钟的本地媒体 | 本地媒体可读且时长符合要求 |
+| 4 | 执行90分钟真实 API 长片 | 用户在脚本中确认本次费用 | 机器报告 `status=PASS` |
+| 5 | 完成六类端到端听审 | 真实链路可运行；固定样片就绪 | 本节逐项填写并达到6/6通过 |
+| 6 | 执行最终回归 | 前五项完成 | `scripts/run-acceptance.sh --mode final` 返回 PASS |
+| 7 | 提交并更新 PR | 最终回归通过 | 提交验收记录，PR 转 Ready 后合并 |
 
 ## 七、依据和证据位置
 
@@ -126,4 +135,5 @@ scripts/run-acceptance.sh \
 3. 分离器资格报告：`docs/benchmarks/separator-qualification.md`。
 4. 内容路由资格报告：`docs/benchmarks/router-qualification.md`。
 5. 本次离线机器报告：`.artifacts/acceptance-offline.json`。
-6. 本次真实 API 状态报告：`.artifacts/acceptance-real-api.json`、`.artifacts/acceptance-real-long.json`。
+6. 本次真实 API 冒烟报告：`.artifacts/acceptance-real-api.json`、`.artifacts/acceptance-real-api.runner.json`、`.artifacts/acceptance-real-api.runner.time`。
+7. 90分钟真实 API 长测状态报告：`.artifacts/acceptance-real-long.json`。
