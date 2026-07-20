@@ -228,6 +228,7 @@ private actor CachedAPIKeyState {
         case unloaded
         case missing
         case loaded(Secret)
+        case failed(any Error)
     }
 
     private let keychain: KeychainStore
@@ -240,7 +241,14 @@ private actor CachedAPIKeyState {
     func requestCopy() throws -> Secret? {
         switch state {
         case .unloaded:
-            guard let loaded = try keychain.load() else {
+            let loaded: Secret?
+            do {
+                loaded = try keychain.load()
+            } catch {
+                state = .failed(error)
+                throw error
+            }
+            guard let loaded else {
                 state = .missing
                 return nil
             }
@@ -255,6 +263,8 @@ private actor CachedAPIKeyState {
             return nil
         case let .loaded(cached):
             return cached.copy()
+        case let .failed(error):
+            throw error
         }
     }
 }

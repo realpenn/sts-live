@@ -86,7 +86,7 @@ struct EphemeralTokenBrokerTests {
 
     @Test func sequentialIssuesLoadAPIKeyOnceAndUseFreshRequestCopies() async throws {
         let backend = CountingTokenKeychainBackend(apiKey: "cached-api-key")
-        let http = FreshTokenHTTPClient(expectedAPIKey: "cached-api-key")
+        let http = FreshTokenHTTPClient()
         let broker = EphemeralTokenBroker(
             keychain: KeychainStore(backend: backend),
             http: http,
@@ -104,7 +104,7 @@ struct EphemeralTokenBrokerTests {
 
     @Test func concurrentIssuesAcrossBrokerCopiesShareOneAPIKeyLoad() async throws {
         let backend = CountingTokenKeychainBackend(apiKey: "shared-api-key")
-        let http = FreshTokenHTTPClient(expectedAPIKey: "shared-api-key")
+        let http = FreshTokenHTTPClient()
         let broker = EphemeralTokenBroker(
             keychain: KeychainStore(backend: backend),
             http: http,
@@ -124,7 +124,7 @@ struct EphemeralTokenBrokerTests {
         let backend = CountingTokenKeychainBackend()
         let broker = EphemeralTokenBroker(
             keychain: KeychainStore(backend: backend),
-            http: FreshTokenHTTPClient(expectedAPIKey: "unused"),
+            http: FreshTokenHTTPClient(),
             now: { Date(timeIntervalSince1970: 1_800_000_000) }
         )
         let brokerCopy = broker
@@ -133,6 +133,25 @@ struct EphemeralTokenBrokerTests {
             try await broker.issue()
         }
         await #expect(throws: EphemeralTokenBrokerError.missingAPIKey) {
+            try await brokerCopy.issue()
+        }
+
+        #expect(backend.readCount == 1)
+    }
+
+    @Test func keychainReadFailureIsCachedAcrossBrokerCopies() async {
+        let backend = ThrowingCountingTokenKeychainBackend()
+        let broker = EphemeralTokenBroker(
+            keychain: KeychainStore(backend: backend),
+            http: FreshTokenHTTPClient(),
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+        let brokerCopy = broker
+
+        await #expect(throws: TestKeychainReadError.failed) {
+            try await broker.issue()
+        }
+        await #expect(throws: TestKeychainReadError.failed) {
             try await brokerCopy.issue()
         }
 
@@ -271,13 +290,8 @@ private actor RecordingTokenHTTPClient: EphemeralTokenHTTPClient {
 }
 
 private actor FreshTokenHTTPClient: EphemeralTokenHTTPClient {
-    private let expectedAPIKey: String
     private var apiKeys: [String] = []
     private var requestSecrets: [Secret] = []
-
-    init(expectedAPIKey: String) {
-        self.expectedAPIKey = expectedAPIKey
-    }
 
     func send(_ request: TokenHTTPRequest) async throws -> TokenHTTPResponse {
         request.apiKey.withUTF8String { apiKeys.append($0) }
@@ -355,6 +369,32 @@ private final class CountingTokenKeychainBackend: KeychainBackend, @unchecked Se
         defer { lock.unlock() }
         reads += 1
         return value
+    }
+
+    func write(_: Data, service _: String, account _: String) throws {}
+
+    func delete(service _: String, account _: String) throws {}
+}
+
+private enum TestKeychainReadError: Error, Equatable {
+    case failed
+}
+
+private final class ThrowingCountingTokenKeychainBackend: KeychainBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var reads = 0
+
+    var readCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads
+    }
+
+    func read(service _: String, account _: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        reads += 1
+        throw TestKeychainReadError.failed
     }
 
     func write(_: Data, service _: String, account _: String) throws {}
