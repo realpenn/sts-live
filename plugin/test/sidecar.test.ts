@@ -39,6 +39,28 @@ function fileSystem(readResults: Array<string | undefined> = []): SidecarFileSys
 }
 
 describe("SidecarManager", () => {
+  it("opens the sidecar dotenv configuration window", async () => {
+    const utils = utilities({
+      exec: vi.fn(async () => ({ status: 0, stdout: "", stderr: "" })),
+    });
+    const manager = new SidecarManager({
+      utils,
+      files: fileSystem(),
+      health: { check: vi.fn() },
+      wait: vi.fn(),
+      log: vi.fn(),
+    });
+
+    await expect(manager.configureAPIKey()).resolves.toBe(true);
+    expect(utils.exec).toHaveBeenCalledWith(
+      "/plugin-data/bin/sts-live-sidecar",
+      ["--configure-api-key", "--data-root", "/plugin-data"],
+      undefined,
+      expect.any(Function),
+      expect.any(Function),
+    );
+  });
+
   it("reports a stable error when the installed binary is missing", async () => {
     const manager = new SidecarManager({
       utils: utilities({ fileInPath: () => false }),

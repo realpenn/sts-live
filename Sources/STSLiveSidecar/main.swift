@@ -26,6 +26,19 @@ enum STSLiveSidecarMain {
             return
         }
 
+        if arguments.count == 3,
+           arguments[0] == "--configure-api-key",
+           arguments[1] == "--data-root" {
+            let dataRootURL = URL(fileURLWithPath: arguments[2]).standardizedFileURL
+            let store = DotEnvCredentialStore(
+                fileURL: dataRootURL.appendingPathComponent(DotEnvCredentialStore.fileName)
+            )
+            try await MainActor.run {
+                _ = try SecureKeyPrompt(credentials: store).promptAndSave()
+            }
+            return
+        }
+
         guard
             arguments.count == 2,
             arguments[0] == "--rendezvous"
@@ -176,7 +189,7 @@ private enum SidecarCommandError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .invalidArguments:
-            return "expected --version or --rendezvous <path>"
+            return "expected --version, --configure-api-key --data-root <path>, or --rendezvous <path>"
         case let .invalidPort(port):
             return "bound port is outside UInt16 range: \(port)"
         }

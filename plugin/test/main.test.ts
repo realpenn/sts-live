@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   PluginRuntime,
+  setAPIKey,
   type RuntimeBridge,
   type RuntimeController,
 } from "../src/main";
@@ -87,6 +88,30 @@ async function settle(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
 }
+
+describe("Gemini API key menu action", () => {
+  it("reports that the local dotenv key was saved", async () => {
+    const configureAPIKey = vi.fn(async () => true);
+    const showOSD = vi.fn();
+
+    setAPIKey({ configureAPIKey }, showOSD);
+    await settle();
+
+    expect(configureAPIKey).toHaveBeenCalledOnce();
+    expect(showOSD).toHaveBeenCalledWith("Gemini API Key 已保存到本机 .env");
+  });
+
+  it("reports that the local dotenv key was not updated", async () => {
+    const configureAPIKey = vi.fn(async () => false);
+    const showOSD = vi.fn();
+
+    setAPIKey({ configureAPIKey }, showOSD);
+    await settle();
+
+    expect(configureAPIKey).toHaveBeenCalledOnce();
+    expect(showOSD).toHaveBeenCalledWith("Gemini API Key 未更新");
+  });
+});
 
 describe("PluginRuntime", () => {
   it("enables through the controller, starts telemetry, and disables cleanly", async () => {

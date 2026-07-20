@@ -10,6 +10,40 @@ fail() {
   exit 1
 }
 
+api_key_fixture='task-3-secret-fixture'
+configure_data_root="$TMP/configure-data"
+configure_output="$TMP/configure.out"
+printf '%s\n' "$api_key_fixture" | \
+  STS_IINA_DATA_ROOT="$configure_data_root" \
+  "$ROOT/scripts/configure-api-key.sh" >"$configure_output" 2>&1
+if grep -Fq "$api_key_fixture" "$configure_output"; then
+  fail "configure-api-key echoed the API key"
+fi
+grep -Fxq "GEMINI_API_KEY=$api_key_fixture" "$configure_data_root/.env" || \
+  fail "configure-api-key did not persist the API key"
+[[ "$(stat -f '%Lp' "$configure_data_root/.env")" == '600' ]] || \
+  fail "configure-api-key did not set dotenv permissions to 0600"
+
+project_root="$TMP/project-copy"
+mkdir -p "$project_root/scripts"
+cp "$ROOT/scripts/configure-api-key.sh" "$project_root/scripts/configure-api-key.sh"
+printf '%s\n' "$api_key_fixture" | \
+  "$project_root/scripts/configure-api-key.sh" --project \
+  >"$TMP/configure-project.out" 2>&1
+grep -Fxq "GEMINI_API_KEY=$api_key_fixture" "$project_root/.env" || \
+  fail "configure-api-key --project did not write the copied project root"
+if grep -Fq "$api_key_fixture" "$TMP/configure-project.out"; then
+  fail "configure-api-key --project echoed the API key"
+fi
+
+if printf '\n' | STS_IINA_DATA_ROOT="$TMP/configure-empty" \
+  "$ROOT/scripts/configure-api-key.sh" >"$TMP/configure-empty.out" 2>&1
+then
+  fail "configure-api-key accepted an empty API key"
+fi
+[[ ! -e "$TMP/configure-empty/.env" ]] || \
+  fail "configure-api-key wrote dotenv after rejecting an empty API key"
+
 mkdir -p "$TMP/missing-bin" "$TMP/present-bin"
 cat >"$TMP/missing-bin/security" <<'EOF'
 #!/usr/bin/env bash

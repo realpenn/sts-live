@@ -66,13 +66,27 @@ export class SidecarLaunchError extends Error {
 
 export class SidecarManager implements SidecarManagerPort {
   private readonly binaryPath: string;
+  private readonly dataRootPath: string;
   private readonly rendezvousPath: string;
   private readonly redactor = new Redactor();
   private starting: Promise<SidecarHandle> | undefined;
 
   constructor(private readonly options: SidecarManagerOptions) {
     this.binaryPath = options.utils.resolvePath("@data/bin/sts-live-sidecar");
+    this.dataRootPath = options.utils.resolvePath("@data");
     this.rendezvousPath = options.utils.resolvePath("@data/run/sidecar.json");
+  }
+
+  async configureAPIKey(): Promise<boolean> {
+    if (!this.options.utils.fileInPath(this.binaryPath)) return false;
+    const result = await this.options.utils.exec(
+      this.binaryPath,
+      ["--configure-api-key", "--data-root", this.dataRootPath],
+      undefined,
+      (chunk) => this.options.log("info", this.redactor.redact(chunk)),
+      (chunk) => this.options.log("error", this.redactor.redact(chunk)),
+    );
+    return result.status === 0;
   }
 
   start(): Promise<SidecarHandle> {
