@@ -30,6 +30,7 @@ scan_pattern() {
       --glob '!.git/**' \
       --glob '!.build/**' \
       --glob '!node_modules/**' \
+      --glob '!.env' \
       --glob '!*.caf' \
       --glob '!*.flac' \
       --glob '!*.mkv' \

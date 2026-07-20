@@ -10,6 +10,11 @@ fail() {
   exit 1
 }
 
+git -C "$ROOT" check-ignore -q .env || fail "root .env is not ignored"
+if git -C "$ROOT" ls-files --error-unmatch .env >/dev/null 2>&1; then
+  fail "root .env must not be tracked"
+fi
+
 grep -Eq 'brew install .*ripgrep' "$ROOT/.github/workflows/ci.yml" || \
   fail "packaging CI does not install ripgrep required by security-scan.sh"
 
@@ -26,16 +31,18 @@ if grep -Eiq 'LaunchAgents|launchctl|Login Item|curl|wget' <<<"$dry_run"; then
   fail "dry run includes a forbidden install mechanism"
 fi
 
+credential_fixture="$(printf '%s%s' 'AIza' '1234567890abcdefghijklmnop')"
 mkdir -p "$TMP/scan-safe" "$TMP/scan-secret"
 printf 'ordinary diagnostic line\n' >"$TMP/scan-safe/app.log"
+printf '%s\n' "$credential_fixture" >"$TMP/scan-safe/.env"
 "$ROOT/scripts/security-scan.sh" "$TMP/scan-safe"
 
-printf '%s%s\n' 'AIza' '1234567890abcdefghijklmnop' >"$TMP/scan-secret/leak.log"
+printf '%s\n' "$credential_fixture" >"$TMP/scan-secret/leak.log"
 if "$ROOT/scripts/security-scan.sh" "$TMP/scan-secret" >"$TMP/scan.out" 2>&1; then
   fail "injected credential was not rejected"
 fi
 grep -Fq 'leak.log' "$TMP/scan.out" || fail "scanner did not identify the affected file"
-if grep -Fq '1234567890abcdefghijklmnop' "$TMP/scan.out"; then
+if grep -Fq "$credential_fixture" "$TMP/scan.out"; then
   fail "scanner echoed credential contents"
 fi
 

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA_ROOT="${STS_IINA_DATA_ROOT:-$HOME/Library/Application Support/com.colliderli.iina/plugins/.data/com.realpenn.sts-live}"
 MODE=""
 DURATION=""
 MINUTES=""
@@ -18,7 +19,7 @@ Modes:
   real-api-long   --duration 90m --require-cost-confirmation [--report FILE]
   final           [--report FILE]
 
-The real API modes only use Keychain service sts-live.gemini, account api-key.
+The real API modes use a fixed .env file from the repository or IINA data directory.
 EOF
 }
 
@@ -95,7 +96,7 @@ payload = {
     "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "mode": sys.argv[2],
     "status": sys.argv[3],
-    "credential_source": "macOS Keychain only",
+    "credential_source": "fixed dotenv file",
 }
 if sys.argv[4]:
     payload["reason"] = sys.argv[4]
@@ -105,12 +106,14 @@ path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="
 PY
 }
 
-keychain_has_api_key() {
-  command -v security >/dev/null 2>&1 || return 1
-  security find-generic-password \
-    -s sts-live.gemini \
-    -a api-key \
-    >/dev/null 2>&1
+credential_file() {
+  if [[ -f "$ROOT/.env" ]]; then
+    printf '%s\n' "$ROOT/.env"
+  elif [[ -f "$DATA_ROOT/.env" ]]; then
+    printf '%s\n' "$DATA_ROOT/.env"
+  else
+    return 1
+  fi
 }
 
 real_api_runner() {
@@ -180,13 +183,14 @@ run_real_api() {
   local amount="$3"
   local runner
   local input_pcm
+  local credentials
   local runner_report="${REPORT%.json}.runner.json"
   local runner_log="${REPORT%.json}.runner.log"
   local runner_time="${REPORT%.json}.runner.time"
 
-  if ! keychain_has_api_key; then
+  if ! credentials="$(credential_file)"; then
     write_status "NOT_RUN_MISSING_USER_CREDENTIAL"
-    printf '%s: Keychain credential is not configured\n' "$MODE"
+    printf '%s: fixed dotenv credential file is not configured\n' "$MODE"
     return 0
   fi
 
@@ -215,6 +219,7 @@ run_real_api() {
   rm -f "$runner_report"
   local runner_succeeded=1
   if /usr/bin/time -l "$runner" \
+      --credentials-file "$credentials" \
       --mode "$kind" \
       "$amount_flag" "$amount" \
       --input-pcm "$input_pcm" \
@@ -292,7 +297,7 @@ payload = {
     "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "mode": sys.argv[4],
     "status": status,
-    "credential_source": "macOS Keychain only",
+    "credential_source": "fixed dotenv file",
     "checks": {key: checks.get(key, False) for key in sorted(required)},
     "metrics": {
         **source.get("metrics", {}),
@@ -496,9 +501,9 @@ case "$MODE" in
     ;;
   real-api-long)
     [[ "$DURATION" == "90m" ]] || die "real-api-long mode requires --duration 90m"
-    if ! keychain_has_api_key; then
+    if ! credential_file >/dev/null; then
       write_status "NOT_RUN_MISSING_USER_CREDENTIAL"
-      printf '%s: Keychain credential is not configured\n' "$MODE"
+      printf '%s: fixed dotenv credential file is not configured\n' "$MODE"
       exit 0
     fi
     if [[ $REQUIRE_COST_CONFIRMATION -ne 1 ]]; then

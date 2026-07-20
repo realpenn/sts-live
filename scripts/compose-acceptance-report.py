@@ -96,6 +96,7 @@ def main() -> None:
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "mode": "offline",
         "status": status,
+        "credential_source": "fixed dotenv file",
         "duration_minutes": 90,
         "checks": checks,
         "metrics": {
@@ -118,7 +119,7 @@ def main() -> None:
                 "stable bound uses maximum resident set size; peak uses "
                 "macOS peak memory footprint"
             ),
-            "credentials": "repository scan only; no Keychain value was read",
+            "credentials": "fixed dotenv file; repository scan excludes .env",
         },
     }
     options.output.write_text(

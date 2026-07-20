@@ -61,24 +61,17 @@ fi
 [[ ! -e "$TMP/configure-empty/.env" ]] || \
   fail "configure-api-key wrote dotenv after rejecting an empty API key"
 
-mkdir -p "$TMP/missing-bin" "$TMP/present-bin"
-cat >"$TMP/missing-bin/security" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >"${STS_SECURITY_CALL_LOG:?}"
-exit 44
-EOF
-cat >"$TMP/present-bin/security" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >"${STS_SECURITY_CALL_LOG:?}"
-exit 0
-EOF
-chmod +x "$TMP/missing-bin/security" "$TMP/present-bin/security"
+export STS_IINA_DATA_ROOT="$TMP/plugin-data"
+mkdir -p "$STS_IINA_DATA_ROOT"
+chmod 700 "$STS_IINA_DATA_ROOT"
+acceptance_root="$TMP/acceptance-root"
+mkdir -p "$acceptance_root/scripts"
+cp "$ROOT/scripts/run-acceptance.sh" "$acceptance_root/scripts/run-acceptance.sh"
+acceptance_script="$acceptance_root/scripts/run-acceptance.sh"
 
 missing_report="$TMP/missing.json"
-STS_SECURITY_CALL_LOG="$TMP/missing-security.log" \
-  PATH="$TMP/missing-bin:/usr/bin:/bin" \
-  GEMINI_API_KEY='must-not-be-considered' \
-  "$ROOT/scripts/run-acceptance.sh" \
+GEMINI_API_KEY='must-not-be-considered' \
+  "$acceptance_script" \
     --mode real-api-smoke \
     --minutes 3 \
     --report "$missing_report"
@@ -90,20 +83,17 @@ import sys
 report = json.load(open(sys.argv[1], encoding="utf-8"))
 assert report["mode"] == "real-api-smoke"
 assert report["status"] == "NOT_RUN_MISSING_USER_CREDENTIAL"
-assert report["credential_source"] == "macOS Keychain only"
+assert report["credential_source"] == "fixed dotenv file"
 assert "must-not-be-considered" not in json.dumps(report)
 PY
 
-grep -Fq 'find-generic-password -s sts-live.gemini -a api-key' \
-  "$TMP/missing-security.log" || fail "script queried the wrong Keychain item"
-if grep -Eq '(^|[[:space:]])-w($|[[:space:]])' "$TMP/missing-security.log"; then
-  fail "script read the Keychain secret while checking availability"
-fi
+acceptance_api_key_fixture='task-4-secret-fixture'
+printf 'GEMINI_API_KEY=%s\n' "$acceptance_api_key_fixture" \
+  >"$STS_IINA_DATA_ROOT/.env"
+chmod 600 "$STS_IINA_DATA_ROOT/.env"
 
 cost_report="$TMP/cost.json"
-if STS_SECURITY_CALL_LOG="$TMP/present-security.log" \
-  PATH="$TMP/present-bin:/usr/bin:/bin" \
-  "$ROOT/scripts/run-acceptance.sh" \
+if "$acceptance_script" \
     --mode real-api-long \
     --duration 90m \
     --require-cost-confirmation \
@@ -120,6 +110,7 @@ report = json.load(open(sys.argv[1], encoding="utf-8"))
 assert report["mode"] == "real-api-long"
 assert report["status"] == "NOT_RUN_COST_NOT_CONFIRMED"
 assert report["cost_confirmation"] is False
+assert report["credential_source"] == "fixed dotenv file"
 PY
 
 failure_root="$TMP/failure-root"
@@ -140,6 +131,7 @@ EOF
 cat >"$failure_root/.build/release/sts-real-api-acceptance" <<'EOF'
 #!/usr/bin/env bash
 report=''
+printf '%s\n' "$@" >"${STS_RUNNER_ARGS_LOG:?}"
 while [[ $# -gt 0 ]]; do
   if [[ "$1" == '--report' ]]; then
     report="$2"
@@ -184,9 +176,9 @@ chmod +x \
   "$failure_root/.build/release/sts-real-api-acceptance"
 : >"$failure_root/media.mkv"
 failure_report="$failure_root/outer.json"
-if STS_SECURITY_CALL_LOG="$TMP/failure-security.log" \
+if STS_RUNNER_ARGS_LOG="$TMP/failure-runner-args.log" \
   STS_REAL_API_SMOKE_MEDIA="$failure_root/media.mkv" \
-  PATH="$TMP/present-bin:$failure_root/fake-bin:/usr/bin:/bin" \
+  PATH="$failure_root/fake-bin:/usr/bin:/bin" \
   "$failure_root/scripts/run-acceptance.sh" \
     --mode real-api-smoke \
     --minutes 3 \
@@ -203,7 +195,25 @@ assert report["status"] == "FAIL"
 assert report["checks"]["source_binding_valid"] is False
 assert report["metrics"]["completed_response_count"] == 0
 PY
+python3 - \
+  "$TMP/failure-runner-args.log" \
+  "$STS_IINA_DATA_ROOT/.env" \
+  "$acceptance_api_key_fixture" <<'PY'
+import pathlib
+import sys
 
+arguments = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+credential_index = arguments.index("--credentials-file")
+assert pathlib.Path(arguments[credential_index + 1]).resolve() == pathlib.Path(
+    sys.argv[2]
+).resolve(), arguments
+assert all(sys.argv[3] not in argument for argument in arguments), arguments
+PY
+
+project_acceptance_fixture='task-4-project-secret-fixture'
+printf 'GEMINI_API_KEY=%s\n' "$project_acceptance_fixture" \
+  >"$failure_root/.env"
+chmod 600 "$failure_root/.env"
 stale_report="$failure_root/stale-outer.json"
 cat >"${stale_report%.json}.runner.json" <<'JSON'
 {
@@ -214,10 +224,10 @@ cat >"${stale_report%.json}.runner.json" <<'JSON'
   "metrics": {"completed_response_count": 99}
 }
 JSON
-if STS_SECURITY_CALL_LOG="$TMP/stale-security.log" \
+if STS_RUNNER_ARGS_LOG="$TMP/stale-runner-args.log" \
   STS_REAL_API_SMOKE_MEDIA="$failure_root/media.mkv" \
   STS_FAKE_RUNNER_SKIP_REPORT=1 \
-  PATH="$TMP/present-bin:$failure_root/fake-bin:/usr/bin:/bin" \
+  PATH="$failure_root/fake-bin:/usr/bin:/bin" \
   "$failure_root/scripts/run-acceptance.sh" \
     --mode real-api-smoke \
     --minutes 3 \
@@ -234,6 +244,20 @@ assert report["status"] == "FAIL"
 assert report["reason"] == "real API acceptance runner failed"
 assert "checks" not in report
 assert "metrics" not in report
+PY
+python3 - \
+  "$TMP/stale-runner-args.log" \
+  "$failure_root/.env" \
+  "$project_acceptance_fixture" <<'PY'
+import pathlib
+import sys
+
+arguments = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+credential_index = arguments.index("--credentials-file")
+assert pathlib.Path(arguments[credential_index + 1]).resolve() == pathlib.Path(
+    sys.argv[2]
+).resolve(), arguments
+assert all(sys.argv[3] not in argument for argument in arguments), arguments
 PY
 
 if "$ROOT/scripts/run-acceptance.sh" --mode unknown >"$TMP/unknown.out" 2>&1; then
@@ -337,12 +361,16 @@ assert report["metrics"]["stable_working_set_upper_bound_bytes"] == 3 * 1024**3
 assert report["metrics"]["peak_working_set_bytes"] == 7 * 1024**3
 assert report["checks"]["stable_working_set_below_4gb"] is True
 assert report["checks"]["peak_working_set_at_most_8gb"] is True
+assert report["credential_source"] == "fixed dotenv file"
 PY
 
 [[ -f "$ROOT/Sources/STSRealAPIAcceptance/main.swift" ]] || \
   fail "built-in real API acceptance runner source is missing"
 grep -Fq '.executable(name: "sts-real-api-acceptance"' "$ROOT/Package.swift" || \
   fail "built-in real API acceptance runner product is missing"
+grep -Fq 'let credentialsFile = value(after: "--credentials-file")' \
+  "$ROOT/Sources/STSRealAPIAcceptance/main.swift" || \
+  fail "real API runner does not parse --credentials-file"
 grep -Fq '"source_binding_valid"' "$ROOT/scripts/run-acceptance.sh" || \
   fail "outer real API report must retain source-binding evidence"
 grep -Fq '"sequence_integrity"' "$ROOT/scripts/run-acceptance.sh" || \
