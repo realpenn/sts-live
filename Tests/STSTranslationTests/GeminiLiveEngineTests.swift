@@ -5,6 +5,25 @@ import Testing
 
 @Suite("GeminiLiveEngineTests", .serialized, .timeLimit(.minutes(1)))
 struct GeminiLiveEngineTests {
+    @Test func activitySnapshotLinearizesEventsAndStreamClosure() async throws {
+        try await withServer(.normal) { fake in
+            let engine = GeminiLiveEngine(endpoint: fake.endpoint, tokens: fake.tokenBroker())
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 146))
+
+            #expect(await engine.currentActivitySnapshot() ==
+                TranslationEngineCandidateActivitySnapshot(
+                    emittedEventCount: 1,
+                    streamTerminated: false
+                ))
+            await engine.close()
+            #expect(await engine.currentActivitySnapshot() ==
+                TranslationEngineCandidateActivitySnapshot(
+                    emittedEventCount: 2,
+                    streamTerminated: true
+                ))
+        }
+    }
+
     @Test func sendsLockedSetupBeforeExactRealtimeAudio() async throws {
         try await withServer(.normal) { fake in
             let engine = GeminiLiveEngine(endpoint: fake.endpoint, tokens: fake.tokenBroker())
