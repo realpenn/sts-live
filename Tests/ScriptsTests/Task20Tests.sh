@@ -433,7 +433,10 @@ await_group = source.index("while let operation = try await group.next()", remai
 assert warmup < recovery_group < resume < remaining_stream < await_group, (
     "smoke recovery and PCM streaming must run concurrently"
 )
-assert "recoveryDeadlineExceeded" in source
+assert "maximumSeconds: min(60, options.durationSeconds)" in source
+assert "seconds: 45" in source
+assert "candidate != handle" in source
+assert "resumeHandleSupersededDuringRecovery" in source
 assert "clock.sleep(until: deadline)" in source
 assert "responseCompletionWaitSeconds" not in source
 assert "waitForCompletedResponses" not in source

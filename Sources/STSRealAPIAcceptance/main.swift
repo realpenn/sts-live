@@ -309,7 +309,7 @@ enum STSRealAPIAcceptanceMain {
 
         while true {
             guard clock.now < deadline else {
-                throw RealAPIAcceptanceError.recoveryDeadlineExceeded
+                throw RealAPIAcceptanceError.resumeHandleSupersededDuringRecovery
             }
             let attemptedHandle = handle
             do {
@@ -319,17 +319,17 @@ enum STSRealAPIAcceptanceMain {
                     }
                     group.addTask {
                         try await clock.sleep(until: deadline)
-                        throw RealAPIAcceptanceError.recoveryDeadlineExceeded
+                        throw RealAPIAcceptanceError.resumeHandleSupersededDuringRecovery
                     }
                     defer { group.cancelAll() }
                     _ = try await group.next()
                 }
                 guard clock.now < deadline else {
-                    throw RealAPIAcceptanceError.recoveryDeadlineExceeded
+                    throw RealAPIAcceptanceError.resumeHandleSupersededDuringRecovery
                 }
                 return
-            } catch RealAPIAcceptanceError.recoveryDeadlineExceeded {
-                throw RealAPIAcceptanceError.recoveryDeadlineExceeded
+            } catch RealAPIAcceptanceError.resumeHandleSupersededDuringRecovery {
+                throw RealAPIAcceptanceError.resumeHandleSupersededDuringRecovery
             } catch {
                 var latest: String?
                 while clock.now < deadline {
@@ -341,7 +341,7 @@ enum STSRealAPIAcceptanceMain {
                     try await Task.sleep(for: .milliseconds(100))
                 }
                 guard let latest else {
-                    throw RealAPIAcceptanceError.recoveryDeadlineExceeded
+                    throw RealAPIAcceptanceError.resumeHandleSupersededDuringRecovery
                 }
                 handle = latest
             }
@@ -708,7 +708,7 @@ private enum RealAPIAcceptanceError: Error, CustomStringConvertible {
     case invalidInputPCM
     case inputShorterThanRequestedDuration
     case resumeHandleUnavailable
-    case recoveryDeadlineExceeded
+    case resumeHandleSupersededDuringRecovery
     case recoveryUnavailable
     case usableOutputUnavailable
     case acceptanceChecksFailed
@@ -723,8 +723,8 @@ private enum RealAPIAcceptanceError: Error, CustomStringConvertible {
             "long-run PCM input is shorter than the requested duration"
         case .resumeHandleUnavailable:
             "Gemini did not provide a resumable session handle"
-        case .recoveryDeadlineExceeded:
-            "Gemini session recovery exceeded the absolute deadline"
+        case .resumeHandleSupersededDuringRecovery:
+            "Gemini resume handle was superseded during bounded session recovery"
         case .recoveryUnavailable:
             "Gemini session recovery did not complete"
         case .usableOutputUnavailable:
