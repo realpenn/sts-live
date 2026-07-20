@@ -1,6 +1,10 @@
 import Foundation
 import STSCore
 
+typealias CapacityRecoveryTriggerExecutor = @Sendable (
+    _ operation: @escaping @Sendable () async -> Void
+) async -> Void
+
 public enum TranslationRecoveryEvent: Equatable, Sendable {
     case reconnecting(attempt: Int, retryDelay: Duration?)
     case reconnected
@@ -139,6 +143,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     private let rotationInterval: Duration
     private let candidateSetupTimeout: Duration
     private let backoff: ReconnectBackoff
+    private let capacityRecoveryTriggerExecutor: CapacityRecoveryTriggerExecutor
     private let sessionID = UUID()
 
     private var configuration: TranslationConfiguration?
@@ -162,6 +167,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     private var latestHandle: StoredResumeHandle?
     private var replayLedger: InputReplayLedger
     private var replayReservationQueue: [ReplayReservationRequest] = []
+    private var pendingCapacityRecoveryTrigger: CapacityRecoveryTrigger?
     private var recoveryReplayCursor: RecoveryReplayCursor?
 
     private var highestResponseSequence: UInt64 = 0
@@ -187,6 +193,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         rotationInterval = Self.proactiveRotationInterval
         candidateSetupTimeout = Self.candidateSetupTimeout
         backoff = ReconnectBackoff()
+        capacityRecoveryTriggerExecutor = { operation in await operation() }
         replayLedger = InputReplayLedger()
         let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
         eventStream = pair.stream
@@ -199,13 +206,17 @@ public actor ResilientTranslationSession: TranslationEngine {
         rotationInterval: Duration,
         candidateSetupTimeout: Duration = ResilientTranslationSession.candidateSetupTimeout,
         replayLedgerMaximumBytes: Int = InputReplayLedger.productionMaximumBytes,
-        replayLedgerMaximumCommands: Int = InputReplayLedger.productionMaximumCommands
+        replayLedgerMaximumCommands: Int = InputReplayLedger.productionMaximumCommands,
+        capacityRecoveryTriggerExecutor: @escaping CapacityRecoveryTriggerExecutor = {
+            operation in await operation()
+        }
     ) {
         self.factory = factory
         self.clock = clock
         self.rotationInterval = rotationInterval
         self.candidateSetupTimeout = candidateSetupTimeout
         backoff = ReconnectBackoff()
+        self.capacityRecoveryTriggerExecutor = capacityRecoveryTriggerExecutor
         replayLedger = InputReplayLedger(
             maximumBytes: replayLedgerMaximumBytes,
             maximumCommands: replayLedgerMaximumCommands
@@ -1361,6 +1372,7 @@ public actor ResilientTranslationSession: TranslationEngine {
 
         while let request = replayReservationQueue.first {
             if request.cancellationState.isCancelled {
+                invalidateCapacityRecoveryTrigger(for: request.id)
                 replayReservationQueue.removeFirst()
                 request.continuation.resume(throwing: CancellationError())
                 continue
@@ -1373,13 +1385,14 @@ public actor ResilientTranslationSession: TranslationEngine {
                     lifecycle: request.lifecycle
                 )
             } catch {
+                invalidateCapacityRecoveryTrigger(for: request.id)
                 replayReservationQueue.removeFirst()
                 request.continuation.resume(throwing: error)
                 continue
             }
 
             guard replayLedger.canReserve(request.command) else {
-                Task { await self.startRecovery(for: .fault) }
+                scheduleCapacityRecoveryTrigger(for: request)
                 return
             }
             guard inFlightSends == 0 else { return }
@@ -1388,6 +1401,7 @@ public actor ResilientTranslationSession: TranslationEngine {
                 return
             }
 
+            invalidateCapacityRecoveryTrigger(for: request.id)
             replayReservationQueue.removeFirst()
             inFlightSends += 1
             request.continuation.resume(returning: ReplaySubmission(
@@ -1403,14 +1417,58 @@ public actor ResilientTranslationSession: TranslationEngine {
             return
         }
         let request = replayReservationQueue.remove(at: index)
+        invalidateCapacityRecoveryTrigger(for: request.id)
         request.continuation.resume(throwing: CancellationError())
         drainReplayReservationQueue()
     }
 
     private func failReplayReservationQueue(with error: any Error) {
+        pendingCapacityRecoveryTrigger = nil
         let requests = replayReservationQueue
         replayReservationQueue.removeAll()
         requests.forEach { $0.continuation.resume(throwing: error) }
+    }
+
+    private func scheduleCapacityRecoveryTrigger(for request: ReplayReservationRequest) {
+        if pendingCapacityRecoveryTrigger?.matches(request) == true { return }
+
+        let trigger = CapacityRecoveryTrigger(
+            id: UUID(),
+            requestID: request.id,
+            lifecycle: request.lifecycle,
+            generationID: request.generationID
+        )
+        pendingCapacityRecoveryTrigger = trigger
+        Task { [self, capacityRecoveryTriggerExecutor] in
+            await capacityRecoveryTriggerExecutor {
+                await self.capacityRecoveryTriggerFired(trigger)
+            }
+        }
+    }
+
+    private func capacityRecoveryTriggerFired(_ trigger: CapacityRecoveryTrigger) async {
+        guard pendingCapacityRecoveryTrigger == trigger else { return }
+        pendingCapacityRecoveryTrigger = nil
+        guard
+            !terminated,
+            !promotionPending,
+            let configuration,
+            configuration.generationID == trigger.generationID,
+            active != nil,
+            lifecycle == trigger.lifecycle,
+            let request = replayReservationQueue.first,
+            request.id == trigger.requestID,
+            request.lifecycle == trigger.lifecycle,
+            request.generationID == trigger.generationID,
+            !request.cancellationState.isCancelled,
+            !replayLedger.canReserve(request.command)
+        else { return }
+        await startRecovery(for: .fault)
+    }
+
+    private func invalidateCapacityRecoveryTrigger(for requestID: UUID) {
+        guard pendingCapacityRecoveryTrigger?.requestID == requestID else { return }
+        pendingCapacityRecoveryTrigger = nil
     }
 
     private func finishPromotion() {
@@ -1481,6 +1539,19 @@ private struct ReplayReservationRequest {
     let lifecycle: UInt64
     let cancellationState: ReplayReservationCancellationState
     let continuation: CheckedContinuation<ReplaySubmission, any Error>
+}
+
+private struct CapacityRecoveryTrigger: Equatable, Sendable {
+    let id: UUID
+    let requestID: UUID
+    let lifecycle: UInt64
+    let generationID: UInt64
+
+    func matches(_ request: ReplayReservationRequest) -> Bool {
+        requestID == request.id
+            && lifecycle == request.lifecycle
+            && generationID == request.generationID
+    }
 }
 
 private final class ReplayReservationCancellationState: @unchecked Sendable {

@@ -1405,6 +1405,94 @@ struct ResilientSessionTests {
         collector.cancel()
     }
 
+    @Test func staleCapacityRecoveryTriggerDoesNotStartSecondRecovery() async throws {
+        let clock = TestSessionClock()
+        let candidateSetupGate = CancellationGate()
+        let candidatePromotionGate = AsyncGate()
+        let unwantedSetupGate = CancellationGate()
+        let triggerExecutor = ControlledCapacityRecoveryTriggerExecutor()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let unwantedCandidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(
+                    candidate,
+                    setup: candidateSetupGate,
+                    promotion: candidatePromotionGate
+                ),
+                .candidate(unwantedCandidate, setup: unwantedSetupGate),
+            ]
+        )
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: .seconds(60),
+            replayLedgerMaximumCommands: 1,
+            capacityRecoveryTriggerExecutor: { operation in
+                await triggerExecutor.execute(operation)
+            }
+        )
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 54))
+        await old.emit(.session(generationID: 54, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 54
+        )
+        let queued = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 54
+        )
+        try await session.sendAudio(first)
+
+        await old.emit(.fault(generationID: 54, .disconnected))
+        try await factory.waitForRequestCount(2)
+        let reconnecting = TranslationEvent.session(
+            generationID: 54,
+            .recovery(.reconnecting(attempt: 1, retryDelay: nil))
+        )
+        try await recorder.waitForEvent(reconnecting)
+
+        let waitingSend = Task { try await session.sendAudio(queued) }
+        try await triggerExecutor.waitForScheduledCount(1)
+        await candidateSetupGate.open()
+        try await candidatePromotionGate.waitForWaiterCount(1)
+        await old.emit(.session(generationID: 54, .resumableHandle("H2")))
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .resumableHandle("H2")
+        ))
+        await candidatePromotionGate.open()
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .recovery(.reconnected)
+        ))
+        try await waitingSend.value
+        #expect(await candidate.submittedCommands == [.audio(first), .audio(queued)])
+
+        await triggerExecutor.runAllAndOpen()
+        await candidate.emit(.session(generationID: 54, .resumableHandle("H3")))
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .resumableHandle("H3")
+        ))
+
+        #expect(await factory.requestCount == 2)
+        #expect((await recorder.events).filter { $0 == reconnecting }.count == 1)
+        await session.close()
+        collector.cancel()
+    }
+
     @Test func closeClearsReplayStateAcrossGeneration() async throws {
         let clock = TestSessionClock()
         let old = ScriptedTranslationEngine()
@@ -3177,6 +3265,46 @@ private actor SendOutcomeRecorder {
 
     func record(_ value: SendOutcome) {
         self.value = value
+    }
+}
+
+private actor ControlledCapacityRecoveryTriggerExecutor {
+    private struct PendingOperation: Sendable {
+        let operation: @Sendable () async -> Void
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private var pending: [PendingOperation] = []
+    private var scheduledCount = 0
+    private var countWaiters: [CountWaiter] = []
+    private var isOpen = false
+
+    func execute(_ operation: @escaping @Sendable () async -> Void) async {
+        scheduledCount += 1
+        let ready = countWaiters.filter { $0.count <= scheduledCount }
+        countWaiters.removeAll { $0.count <= scheduledCount }
+        ready.forEach { $0.continuation.resume() }
+        if isOpen {
+            await operation()
+            return
+        }
+        await withCheckedContinuation {
+            pending.append(PendingOperation(operation: operation, continuation: $0))
+        }
+    }
+
+    func waitForScheduledCount(_ count: Int) async throws {
+        guard scheduledCount < count else { return }
+        await withCheckedContinuation { countWaiters.append(CountWaiter(count, $0)) }
+    }
+
+    func runAllAndOpen() async {
+        isOpen = true
+        while !pending.isEmpty {
+            let next = pending.removeFirst()
+            await next.operation()
+            next.continuation.resume()
+        }
     }
 }
 
