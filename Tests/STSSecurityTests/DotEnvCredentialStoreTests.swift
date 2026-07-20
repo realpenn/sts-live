@@ -59,6 +59,72 @@ struct DotEnvCredentialStoreTests {
         }
     }
 
+    @Test func rejectsWideParentDirectoryPermissionsWhenLoading() throws {
+        let fixture = try DotEnvFixture(contents: "GEMINI_API_KEY=parent-mode-key\n")
+        defer { fixture.remove() }
+        try fixture.chmodDirectory(0o755)
+
+        #expect(throws: DotEnvCredentialStoreError.unsafePermissions(0o755)) {
+            try DotEnvCredentialStore(fileURL: fixture.fileURL).load()
+        }
+    }
+
+    @Test func safelyTightensWideParentDirectoryPermissionsWhenSaving() throws {
+        let fixture = try DotEnvFixture()
+        defer { fixture.remove() }
+        try fixture.chmodDirectory(0o755)
+
+        try DotEnvCredentialStore(fileURL: fixture.fileURL).save(Secret("parent-mode-key"))
+
+        #expect(try fixture.directoryPermissions() == 0o700)
+        #expect(try fixture.permissions() == 0o600)
+    }
+
+    @Test func rejectsParentDirectorySymbolicLinks() throws {
+        let fixture = try DotEnvFixture()
+        defer { fixture.remove() }
+        try fixture.replaceDirectoryWithSymbolicLink()
+        let store = DotEnvCredentialStore(fileURL: fixture.fileURL)
+        let secret = Secret("symbolic-parent-key")
+        defer { secret.erase() }
+
+        #expect(throws: DotEnvCredentialStoreError.symbolicLink) {
+            try store.load()
+        }
+        #expect(throws: DotEnvCredentialStoreError.symbolicLink) {
+            try store.save(secret)
+        }
+    }
+
+    @Test func rejectsParentDirectoriesOwnedByAnotherUserWhenAvailable() throws {
+        guard getuid() != 0 else { return }
+        let fileURL = URL(fileURLWithPath: "/.sts-live-owner-check-\(UUID().uuidString)")
+
+        #expect(throws: DotEnvCredentialStoreError.wrongOwner) {
+            try DotEnvCredentialStore(fileURL: fileURL).load()
+        }
+    }
+
+    @Test func rejectsSecretsThatCannotRoundTripAsOneLiteralAssignment() throws {
+        let fixture = try DotEnvFixture()
+        defer { fixture.remove() }
+        let store = DotEnvCredentialStore(fileURL: fixture.fileURL)
+        let multilineSecret = Secret("first-line\nsecond-line")
+        let commandSecret = Secret("$(credential-command)")
+        defer {
+            multilineSecret.erase()
+            commandSecret.erase()
+        }
+
+        #expect(throws: DotEnvCredentialStoreError.invalidFormat) {
+            try store.save(multilineSecret)
+        }
+        #expect(throws: DotEnvCredentialStoreError.invalidFormat) {
+            try store.save(commandSecret)
+        }
+        #expect(!FileManager.default.fileExists(atPath: fixture.fileURL.path))
+    }
+
     @Test func secretDescriptionsNeverRevealBytesAndEraseClearsStorage() {
         let secret = Secret("literal-secret")
 
@@ -91,6 +157,7 @@ private final class DotEnvFixture {
             at: directoryURL,
             withIntermediateDirectories: false
         )
+        try chmodDirectory(0o700)
 
         if let contents {
             try Data(contents.utf8).write(to: fileURL)
@@ -106,8 +173,22 @@ private final class DotEnvFixture {
         return UInt16(metadata.st_mode & 0o777)
     }
 
+    func directoryPermissions() throws -> UInt16 {
+        var metadata = stat()
+        guard lstat(directoryURL.path, &metadata) == 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return UInt16(metadata.st_mode & 0o777)
+    }
+
     func chmod(_ permissions: mode_t) throws {
         guard Darwin.chmod(fileURL.path, permissions) == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    func chmodDirectory(_ permissions: mode_t) throws {
+        guard Darwin.chmod(directoryURL.path, permissions) == 0 else {
             throw CocoaError(.fileWriteUnknown)
         }
     }
@@ -125,7 +206,31 @@ private final class DotEnvFixture {
         )
     }
 
+    func replaceDirectoryWithSymbolicLink() throws {
+        let targetURL = directoryURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("DotEnvCredentialStoreTarget-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: targetURL,
+            withIntermediateDirectories: false
+        )
+        guard Darwin.chmod(targetURL.path, 0o700) == 0 else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try FileManager.default.removeItem(at: directoryURL)
+        try FileManager.default.createSymbolicLink(
+            at: directoryURL,
+            withDestinationURL: targetURL
+        )
+        symbolicLinkTargetURL = targetURL
+    }
+
     func remove() {
         try? FileManager.default.removeItem(at: directoryURL)
+        if let symbolicLinkTargetURL {
+            try? FileManager.default.removeItem(at: symbolicLinkTargetURL)
+        }
     }
+
+    private var symbolicLinkTargetURL: URL?
 }
