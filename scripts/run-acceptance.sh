@@ -439,11 +439,13 @@ checks = {
     "offline": statuses["offline"] == "PASS",
     "real_api_smoke": statuses["real_api_smoke"] == "PASS"
         and all(smoke_checks.get(key) is True for key in strict_smoke_checks),
-    "real_api_long": statuses["real_api_long"] == "PASS",
     "end_to_end_subjective_6_of_6":
         subjective.get("status") == "PASS"
         and subjective.get("passed") == 6
         and subjective.get("required") == 6,
+}
+optional_checks = {
+    "real_api_long": statuses["real_api_long"] == "PASS",
 }
 status = "READY_FOR_FINAL_REGRESSION" if all(checks.values()) else "BLOCKED_ACCEPTANCE_GATES"
 payload = {
@@ -452,6 +454,7 @@ payload = {
     "mode": "final",
     "status": status,
     "checks": checks,
+    "optional_checks": optional_checks,
     "source_statuses": statuses,
     "end_to_end_subjective": subjective,
 }

@@ -418,6 +418,62 @@ assert report["checks"]["peak_working_set_at_most_8gb"] is True
 assert report["credential_source"] == "fixed dotenv file"
 PY
 
+mkdir -p \
+  "$acceptance_root/.artifacts" \
+  "$acceptance_root/docs/acceptance"
+cat >"$acceptance_root/.artifacts/acceptance-offline.json" <<'EOF'
+{"status":"PASS"}
+EOF
+cat >"$acceptance_root/.artifacts/acceptance-real-api.json" <<'EOF'
+{"status":"PASS","checks":{"source_binding_valid":true,"sequence_integrity":true}}
+EOF
+cat >"$acceptance_root/.artifacts/acceptance-real-long.json" <<'EOF'
+{"status":"NOT_RUN_OPTIONAL"}
+EOF
+cat >"$acceptance_root/docs/acceptance/2026-07-15-m5-max-results.md" <<'EOF'
+<!-- sts-live-acceptance
+{"end_to_end_subjective":{"status":"PASS","passed":6,"required":6}}
+-->
+EOF
+mkdir -p \
+  "$acceptance_root/fake-bin" \
+  "$acceptance_root/plugin" \
+  "$acceptance_root/Tests/ScriptsTests"
+for command in swift npm shellcheck; do
+  cat >"$acceptance_root/fake-bin/$command" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$acceptance_root/fake-bin/$command"
+done
+for gate in Task19Tests.sh Task20Tests.sh; do
+  cat >"$acceptance_root/Tests/ScriptsTests/$gate" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$acceptance_root/Tests/ScriptsTests/$gate"
+done
+cat >"$acceptance_root/scripts/security-scan.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$acceptance_root/scripts/security-scan.sh"
+final_report="$TMP/final-optional-long.json"
+PATH="$acceptance_root/fake-bin:$PATH" \
+  "$acceptance_script" --mode final --report "$final_report"
+python3 - "$final_report" <<'PY'
+import json
+import sys
+
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert report["status"] == "PASS"
+assert report["checks"]["offline"] is True
+assert report["checks"]["real_api_smoke"] is True
+assert report["checks"]["end_to_end_subjective_6_of_6"] is True
+assert report["optional_checks"]["real_api_long"] is False
+assert report["source_statuses"]["real_api_long"] == "NOT_RUN_OPTIONAL"
+PY
+
 [[ -f "$ROOT/Sources/STSRealAPIAcceptance/main.swift" ]] || \
   fail "built-in real API acceptance runner source is missing"
 grep -Fq '.executable(name: "sts-real-api-acceptance"' "$ROOT/Package.swift" || \
