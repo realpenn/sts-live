@@ -36,6 +36,14 @@ enum STSLiveSidecarMain {
         let rendezvousURL = URL(fileURLWithPath: arguments[1])
         let token = makeSessionToken()
         let server = LoopbackServer(sessionToken: token)
+        let dataRootURL = rendezvousURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let dependencies = try DependencyContainer.live(dataRootURL: dataRootURL)
+        let coordinator = dependencies.makeSessionCoordinator { message, connectionID in
+            try? await server.send(message, to: connectionID)
+        }
+        await coordinator.start()
         let store = RendezvousStore()
         let lock = try await store.acquireExclusiveLock(for: rendezvousURL)
         var publishedRendezvous: Rendezvous?
@@ -72,6 +80,7 @@ enum STSLiveSidecarMain {
 
                 case let .disconnected(connectionID):
                     await lease.clientDisconnected()
+                    await coordinator.disconnected(connectionID)
                     if activeSessionOwner == connectionID {
                         activeSessionOwner = nil
                         await lease.sessionEnded()
@@ -85,43 +94,33 @@ enum STSLiveSidecarMain {
                         }
 
                     case .sessionOpen:
-                        if let activeSessionOwner, activeSessionOwner != connectionID {
-                            try? await server.send(
-                                .sessionError(.init(
-                                    code: .sessionInUse,
-                                    retryable: false,
-                                    userMessage: "Another player session is already active."
-                                )),
-                                to: connectionID
-                            )
-                        } else {
-                            if activeSessionOwner == nil {
-                                activeSessionOwner = connectionID
-                                await lease.sessionStarted()
-                            }
-                            try? await server.send(
-                                .sessionState(.init(
-                                    state: .connecting,
-                                    bufferSeconds: 0,
-                                    degradationReason: nil
-                                )),
-                                to: connectionID
-                            )
+                        if activeSessionOwner == nil {
+                            activeSessionOwner = connectionID
+                            await lease.sessionStarted()
                         }
+                        await coordinator.handle(
+                            connectionID: connectionID,
+                            message: message
+                        )
 
                     default:
-                        break
+                        await coordinator.handle(
+                            connectionID: connectionID,
+                            message: message
+                        )
                     }
                 }
             }
 
             idleShutdown.cancel()
+            await coordinator.stop()
             try await server.stop()
             if let publishedRendezvous {
                 _ = try await store.remove(ifMatching: publishedRendezvous, from: rendezvousURL)
             }
             lock.release()
         } catch {
+            await coordinator.stop()
             try? await server.stop()
             if let publishedRendezvous {
                 _ = try? await store.remove(

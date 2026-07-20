@@ -80,9 +80,13 @@ let package = Package(
         .target(
             name: "STSService",
             dependencies: [
+                "STSAudio",
                 "STSCore",
+                "STSMedia",
+                "STSModels",
                 "STSProtocol",
                 "STSSecurity",
+                "STSTranslation",
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOHTTP1", package: "swift-nio"),
                 .product(name: "NIOPosix", package: "swift-nio"),
@@ -160,7 +164,9 @@ let package = Package(
         .testTarget(
             name: "STSServiceTests",
             dependencies: [
+                "STSAudio",
                 "STSCore",
+                "STSMedia",
                 "STSProtocol",
                 "STSService",
                 .product(name: "NIOCore", package: "swift-nio"),
