@@ -2640,7 +2640,7 @@ struct ResilientSessionTests {
         await third.engine.close()
     }
 
-    @Test func geminiFactoryTransfersQuietDrainWithoutPredecessorCompletion() async throws {
+    @Test func geminiFactoryTransfersPartialTurnWithoutFabricatingCompletion() async throws {
         let firstConnection = CandidateGeminiConnection(
             initialMessages: [candidateSetupCompleteMessage()]
         )
@@ -2657,8 +2657,7 @@ struct ResilientSessionTests {
         let factory = GeminiLiveEngineFactory(
             endpoint: URL(string: "wss://fixture.invalid/live")!,
             tokens: broker,
-            transport: transport,
-            endStreamQuietPeriod: .milliseconds(200)
+            transport: transport
         )
         let configuration = TranslationConfiguration.japaneseToSimplifiedChinese(
             generationID: 23
@@ -2692,12 +2691,17 @@ struct ResilientSessionTests {
         let secondCollector = record(second.engine.events(), into: secondRecorder)
         _ = await second.prepareForPromotion(afterResponseSequence: 0)
 
-        try await Task.sleep(for: .milliseconds(300))
         #expect(!(await firstRecorder.events).contains(where: {
             if case .responseCompleted = $0 { true } else { false }
         }))
 
         await second.commitPromotion()
+        #expect(!(await secondRecorder.events).contains(where: {
+            if case .responseCompleted = $0 { true } else { false }
+        }))
+        secondConnection.deliver(Data(
+            #"{"serverContent":{"turnComplete":true}}"#.utf8
+        ))
         _ = await secondRecorder.waitForEvent {
             $0 == .responseCompleted(
                 generationID: 23,
@@ -2705,7 +2709,6 @@ struct ResilientSessionTests {
                 reason: .normal
             )
         }
-        try await Task.sleep(for: .milliseconds(250))
         let firstCompletions = await firstRecorder.events.filter {
             if case .responseCompleted = $0 { true } else { false }
         }

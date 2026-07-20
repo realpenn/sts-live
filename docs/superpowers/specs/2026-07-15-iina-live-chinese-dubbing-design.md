@@ -325,6 +325,7 @@ IINA 插件运行在各播放器实例中。本地伴随服务是单独的 Swift
 9. API Key 从固定 `.env` 文件读取，只用于通过官方 `v1alpha` AuthTokenService 兑换受约束的 ephemeral token。正式 sidecar 只读取 `~/Library/Application Support/com.colliderli.iina/plugins/.data/com.realpenn.sts-live/.env`；源码验收优先读取仓库根目录 `.env`，仅在其不存在时读取正式路径。令牌约束锁定模型、音频响应、`targetLanguageCode=zh-Hans` 和 `echoTargetLanguage=false`，设置为单次使用、30分钟失效。
 10. Live Translation 连接使用 `BidiGenerateContentConstrained`，通过 `Authorization: Token <ephemeral-token>` 请求头认证，不把长期 API Key 或短期令牌放入 WSS URL。
 11. 收到 `GoAway` 或连接接近10分钟时，在现有缓冲耗尽前兑换新令牌并主动建立恢复连接，不等待硬断开。
+12. Live Translation 按连续流处理；只有服务端实际 `turnComplete` 或 `interrupted` 才产生响应完成事件。生产对白段采用显式客户端排空策略：首个可用输出最长等待8秒，每个相关输出将1秒静默窗重新计时，整个排空不超过15秒；客户端静默只表示本地取舍，不声称服务端边界。排空结束或失败后关闭该段连接并等待事件收集器完成，再建立下一段连接，确保旧段晚到输出不会绑定到新段；代价是每段增加一次 token 兑换和 WebSocket 建连延迟，超过既有8秒预缓冲或15秒保护预算时沿现有原声回退路径处理。
 
 ## （三）稳定声线兜底
 

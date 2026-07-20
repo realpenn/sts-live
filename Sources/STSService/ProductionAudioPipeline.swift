@@ -150,8 +150,87 @@ enum ProductionPipelineError: Error, Sendable {
     case invalidSeparatedAudio
     case translationEnded
     case translationFault
-    case emptyTranslation
+    case translationDrainTimedOut
     case scheduleFailed
+}
+
+struct ContinuousClientDrainPolicy: Sendable {
+    let firstOutputDeadline: Duration
+    let quietPeriod: Duration
+    let failureDeadline: Duration
+
+    static let production = ContinuousClientDrainPolicy(
+        firstOutputDeadline: .seconds(8),
+        quietPeriod: .seconds(1),
+        failureDeadline: .seconds(15)
+    )
+}
+
+struct ContinuousClientDrain: Sendable {
+    private let generationID: UInt64
+    private let segmentID: UInt64
+    private let startedAt: Duration
+    private let policy: ContinuousClientDrainPolicy
+    private var output = Data()
+    private var lastRelevantOutputAt: Duration?
+    private var serverCompleted = false
+
+    init(
+        generationID: UInt64,
+        segmentID: UInt64,
+        startedAt: Duration,
+        policy: ContinuousClientDrainPolicy
+    ) {
+        self.generationID = generationID
+        self.segmentID = segmentID
+        self.startedAt = startedAt
+        self.policy = policy
+    }
+
+    var nextDeadline: Duration {
+        min(
+            (!output.isEmpty ? lastRelevantOutputAt : nil).map { $0 + policy.quietPeriod }
+                ?? startedAt + policy.firstOutputDeadline,
+            startedAt + policy.failureDeadline
+        )
+    }
+
+    mutating func observe(_ event: TranslationEvent, at now: Duration) throws {
+        switch event {
+        case let .output(value):
+            guard value.generationID == generationID,
+                  value.sourceSegmentID == segmentID
+            else {
+                throw ProductionPipelineError.translationFault
+            }
+            lastRelevantOutputAt = now
+            if !value.pcm.isEmpty { output.append(value.pcm) }
+
+        case let .responseCompleted(eventGenerationID, _, _):
+            guard eventGenerationID == generationID else { return }
+            serverCompleted = true
+
+        case let .fault(eventGenerationID, _) where eventGenerationID == generationID:
+            throw ProductionPipelineError.translationFault
+
+        default:
+            break
+        }
+    }
+
+    func result(at now: Duration) throws -> Data? {
+        if serverCompleted, !output.isEmpty { return output }
+        if now >= startedAt + policy.failureDeadline {
+            throw ProductionPipelineError.translationDrainTimedOut
+        }
+        guard !output.isEmpty, let lastRelevantOutputAt else {
+            if now >= startedAt + policy.firstOutputDeadline {
+                throw ProductionPipelineError.translationDrainTimedOut
+            }
+            return nil
+        }
+        return now >= lastRelevantOutputAt + policy.quietPeriod ? output : nil
+    }
 }
 
 private actor ProductionDubbingProcessor {
@@ -466,44 +545,52 @@ private actor ProductionDubbingProcessor {
         }
         try await engine.endStream()
 
-        var output = Data()
-        var responseSequence: UInt64?
-        while true {
-            guard let event = await eventMailbox?.next() else {
-                throw ProductionPipelineError.translationEnded
-            }
-            switch event {
-            case let .output(value)
-                where value.generationID == generationID
-                    && value.sourceSegmentID == segmentID:
-                responseSequence = value.responseSequence
-                output.append(value.pcm)
-
-            case let .responseCompleted(eventGenerationID, sequence, _)
-                where eventGenerationID == generationID
-                    && (responseSequence == nil || sequence == responseSequence):
-                guard !output.isEmpty else {
-                    throw ProductionPipelineError.emptyTranslation
+        let clock = ContinuousResilientSessionClock()
+        var drain = ContinuousClientDrain(
+            generationID: generationID,
+            segmentID: segmentID,
+            startedAt: clock.now,
+            policy: .production
+        )
+        do {
+            while true {
+                let now = clock.now
+                if let output = try drain.result(at: now) {
+                    await isolateTranslationSession()
+                    let samples = Self.floatSamples(output)
+                    return try resampler.convert(
+                        AudioSamples(
+                            samples: samples,
+                            sampleRate: 24_000,
+                            channelCount: 1
+                        ),
+                        sampleRate: 48_000,
+                        channelCount: 2
+                    )
                 }
-                let samples = Self.floatSamples(output)
-                return try resampler.convert(
-                    AudioSamples(
-                        samples: samples,
-                        sampleRate: 24_000,
-                        channelCount: 1
-                    ),
-                    sampleRate: 48_000,
-                    channelCount: 2
-                )
-
-            case let .fault(eventGenerationID, _)
-                where eventGenerationID == generationID:
-                throw ProductionPipelineError.translationFault
-
-            default:
-                continue
+                guard let event = await eventMailbox?.next(
+                    until: drain.nextDeadline,
+                    clock: clock
+                ) else {
+                    guard eventMailbox != nil else {
+                        throw ProductionPipelineError.translationEnded
+                    }
+                    continue
+                }
+                try drain.observe(event, at: clock.now)
             }
+        } catch {
+            await isolateTranslationSession()
+            throw error
         }
+    }
+
+    private func isolateTranslationSession() async {
+        if let engine { await engine.close() }
+        if let eventTask { await eventTask.value }
+        self.engine = nil
+        eventTask = nil
+        eventMailbox = nil
     }
 
     private func translationEngine(
@@ -690,33 +777,75 @@ private actor ProductionDubbingProcessor {
 }
 
 private actor TranslationEventMailbox {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<TranslationEvent?, Never>
+        let timeout: Task<Void, Never>
+    }
+
     private var values: [TranslationEvent] = []
-    private var waiters: [CheckedContinuation<TranslationEvent?, Never>] = []
+    private var waiters: [Waiter] = []
     private var isFinished = false
 
     func push(_ event: TranslationEvent) {
         guard !isFinished else { return }
         if let waiter = waiters.first {
             waiters.removeFirst()
-            waiter.resume(returning: event)
+            waiter.timeout.cancel()
+            waiter.continuation.resume(returning: event)
         } else {
             values.append(event)
         }
     }
 
-    func next() async -> TranslationEvent? {
-        if !values.isEmpty {
-            return values.removeFirst()
-        }
+    func next(
+        until deadline: Duration,
+        clock: any ResilientSessionClock
+    ) async -> TranslationEvent? {
+        if !values.isEmpty { return values.removeFirst() }
         if isFinished { return nil }
-        return await withCheckedContinuation { waiters.append($0) }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let timeout = Task { [weak self] in
+                    do {
+                        try await clock.sleep(until: deadline)
+                    } catch {
+                        return
+                    }
+                    await self?.timeout(id: id)
+                }
+                waiters.append(Waiter(
+                    id: id,
+                    continuation: continuation,
+                    timeout: timeout
+                ))
+            }
+        } onCancel: {
+            Task { await self.cancel(id: id) }
+        }
     }
 
     func finish() {
         guard !isFinished else { return }
         isFinished = true
-        waiters.forEach { $0.resume(returning: nil) }
+        waiters.forEach {
+            $0.timeout.cancel()
+            $0.continuation.resume(returning: nil)
+        }
         waiters.removeAll()
+    }
+
+    private func timeout(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume(returning: nil)
+    }
+
+    private func cancel(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.timeout.cancel()
+        waiter.continuation.resume(returning: nil)
     }
 }
 

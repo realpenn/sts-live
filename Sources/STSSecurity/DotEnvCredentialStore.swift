@@ -308,7 +308,16 @@ public struct DotEnvCredentialStore: CredentialStore {
     }
 
     private func parse(_ data: Data) throws -> Secret {
-        var value: ContiguousArray<UInt8>?
+        var extractedValue = ContiguousArray<UInt8>()
+        return try Self.parse(data, extractedValue: &extractedValue)
+    }
+
+    static func parse(
+        _ data: Data,
+        extractedValue: inout ContiguousArray<UInt8>
+    ) throws -> Secret {
+        defer { erase(&extractedValue) }
+        var foundValue = false
         var lineStart = data.startIndex
 
         while lineStart < data.endIndex {
@@ -319,7 +328,7 @@ public struct DotEnvCredentialStore: CredentialStore {
                 guard line.starts(with: Self.assignmentPrefix) else {
                     throw DotEnvCredentialStoreError.invalidFormat
                 }
-                guard value == nil else {
+                guard !foundValue else {
                     throw DotEnvCredentialStoreError.invalidFormat
                 }
 
@@ -327,16 +336,25 @@ public struct DotEnvCredentialStore: CredentialStore {
                 guard !valueBytes.isEmpty, valueBytes.allSatisfy(Self.isLiteralByte) else {
                     throw DotEnvCredentialStoreError.invalidFormat
                 }
-                value = ContiguousArray(valueBytes)
+                extractedValue = ContiguousArray(valueBytes)
+                foundValue = true
             }
 
             lineStart = lineEnd == data.endIndex ? data.endIndex : data.index(after: lineEnd)
         }
 
-        guard let value else {
+        guard foundValue else {
             throw DotEnvCredentialStoreError.invalidFormat
         }
-        return Secret(copying: value)
+        return Secret(copying: extractedValue)
+    }
+
+    private static func erase(_ bytes: inout ContiguousArray<UInt8>) {
+        bytes.withUnsafeMutableBufferPointer { buffer in
+            guard let baseAddress = buffer.baseAddress, !buffer.isEmpty else { return }
+            _ = memset_s(baseAddress, buffer.count, 0, buffer.count)
+        }
+        bytes.removeAll(keepingCapacity: false)
     }
 
     private static func isLiteralByte(_ byte: UInt8) -> Bool {

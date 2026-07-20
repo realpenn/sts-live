@@ -27,113 +27,131 @@ enum STSRealAPIAcceptanceMain {
         }
 
         let generationID: UInt64 = 1
-        let sourceSegmentID: UInt64 = 1
-        let sourceMediaRange = 0..<Double(options.durationSeconds)
+        let sourceBindings = RealAPISourceBinding.covering(
+            durationSeconds: options.durationSeconds
+        )
         let configuration = TranslationConfiguration.japaneseToSimplifiedChinese(
             generationID: generationID
         )
         let observation = RealAPIObservation(
             generationID: generationID,
-            sourceSegmentID: sourceSegmentID,
-            sourceMediaRange: sourceMediaRange
+            sourceBindings: sourceBindings
         )
         let credentialStore = DotEnvCredentialStore(fileURL: options.credentialsFile)
         let tokens = EphemeralTokenBroker(credentials: credentialStore)
-        let session = ResilientTranslationSession(
-            factory: GeminiLiveEngineFactory(tokens: tokens)
-        )
-        let collector = Task {
-            do {
-                for try await event in session.events() {
-                    await observation.record(event)
-                }
-            } catch {
-                await observation.recordStreamFailure()
-            }
-        }
 
         let operation: () async throws -> Void = {
-            try await session.open(configuration)
-            await observation.recordEphemeralTokenSuccess()
-
-            var sentChunkCount = 0
-            var recoveryHandle: String?
-            if options.mode == .smoke {
-                let warmup = try await streamUntilResumeHandle(
-                    input,
-                    bytesPerChunk: bytesPerChunk,
-                    maximumSeconds: min(60, options.durationSeconds),
-                    repeatInput: options.repeatInput,
-                    generationID: generationID,
-                    sourceSegmentID: sourceSegmentID,
-                    sourceMediaRange: sourceMediaRange,
-                    session: session,
-                    observation: observation
-                )
-                sentChunkCount = warmup.sentChunkCount
-                recoveryHandle = warmup.resumeHandle
-            }
-
             let totalChunkCount = options.durationSeconds * 10
-            if let recoveryHandle {
-                let remainingStartChunkIndex = sentChunkCount
-                let remainingChunkCount = totalChunkCount - sentChunkCount
-                try await withThrowingTaskGroup(of: SmokeOperation.self) { group in
-                    group.addTask {
-                        try await resumeWithLatestHandle(
-                            session: session,
-                            observation: observation,
-                            initialHandle: recoveryHandle,
-                            seconds: 45
-                        )
-                        return .recovered
+            for (bindingIndex, binding) in sourceBindings.enumerated() {
+                let segmentStart = totalChunkCount * bindingIndex / sourceBindings.count
+                let segmentEnd = totalChunkCount * (bindingIndex + 1) / sourceBindings.count
+                let segmentChunkCount = segmentEnd - segmentStart
+                let session = ResilientTranslationSession(
+                    factory: GeminiLiveEngineFactory(tokens: tokens)
+                )
+                let collector = Task {
+                    do {
+                        for try await event in session.events() {
+                            await observation.record(event)
+                        }
+                    } catch {
+                        await observation.recordStreamFailure()
                     }
-                    group.addTask {
+                }
+                do {
+                    try await session.open(configuration)
+                    await observation.recordEphemeralTokenSuccess()
+
+                    var sentChunkCount = 0
+                    var recoveryHandle: String?
+                    if options.mode == .smoke, bindingIndex == 0 {
+                        let warmup = try await streamUntilResumeHandle(
+                            input,
+                            bytesPerChunk: bytesPerChunk,
+                            startChunkIndex: segmentStart,
+                            maximumSeconds: min(30, max(1, segmentChunkCount / 20)),
+                            repeatInput: options.repeatInput,
+                            generationID: generationID,
+                            sourceBindings: [binding],
+                            totalChunkCount: totalChunkCount,
+                            session: session,
+                            observation: observation
+                        )
+                        sentChunkCount = warmup.sentChunkCount
+                        recoveryHandle = warmup.resumeHandle
+                    }
+
+                    if let recoveryHandle {
+                        let remainingStartChunkIndex = segmentStart + sentChunkCount
+                        let remainingChunkCount = segmentChunkCount - sentChunkCount
+                        try await withThrowingTaskGroup(of: SmokeOperation.self) { group in
+                            group.addTask {
+                                try await resumeWithLatestHandle(
+                                    session: session,
+                                    observation: observation,
+                                    initialHandle: recoveryHandle,
+                                    seconds: 45
+                                )
+                                return .recovered
+                            }
+                            group.addTask {
+                                _ = try await streamRealtimeAudio(
+                                    input,
+                                    bytesPerChunk: bytesPerChunk,
+                                    startChunkIndex: remainingStartChunkIndex,
+                                    chunkCount: remainingChunkCount,
+                                    repeatInput: options.repeatInput,
+                                    generationID: generationID,
+                                    sourceBindings: [binding],
+                                    totalChunkCount: totalChunkCount,
+                                    session: session
+                                )
+                                return .streamed
+                            }
+                            var completed: Set<SmokeOperation> = []
+                            while let operation = try await group.next() {
+                                completed.insert(operation)
+                            }
+                            guard completed == Set(SmokeOperation.allCases) else {
+                                throw RealAPIAcceptanceError.recoveryUnavailable
+                            }
+                        }
+                    } else if sentChunkCount < segmentChunkCount {
                         _ = try await streamRealtimeAudio(
                             input,
                             bytesPerChunk: bytesPerChunk,
-                            startChunkIndex: remainingStartChunkIndex,
-                            chunkCount: remainingChunkCount,
+                            startChunkIndex: segmentStart + sentChunkCount,
+                            chunkCount: segmentChunkCount - sentChunkCount,
                             repeatInput: options.repeatInput,
                             generationID: generationID,
-                            sourceSegmentID: sourceSegmentID,
-                            sourceMediaRange: sourceMediaRange,
+                            sourceBindings: [binding],
+                            totalChunkCount: totalChunkCount,
                             session: session
                         )
-                        return .streamed
                     }
-                    var completed: Set<SmokeOperation> = []
-                    while let operation = try await group.next() {
-                        completed.insert(operation)
+                    if recoveryHandle != nil {
+                        guard await observation.waitForReconnects(1, seconds: 30) else {
+                            throw RealAPIAcceptanceError.recoveryUnavailable
+                        }
                     }
-                    guard completed == Set(SmokeOperation.allCases) else {
-                        throw RealAPIAcceptanceError.recoveryUnavailable
+                    try await session.endStream()
+                    guard await observation.waitForSourceBinding(
+                        bindingIndex,
+                        seconds: 60
+                    ) else {
+                        throw RealAPIAcceptanceError.usableOutputUnavailable
                     }
-                }
-            } else if sentChunkCount < totalChunkCount {
-                _ = try await streamRealtimeAudio(
-                    input,
-                    bytesPerChunk: bytesPerChunk,
-                    startChunkIndex: sentChunkCount,
-                    chunkCount: totalChunkCount - sentChunkCount,
-                    repeatInput: options.repeatInput,
-                    generationID: generationID,
-                    sourceSegmentID: sourceSegmentID,
-                    sourceMediaRange: sourceMediaRange,
-                    session: session
-                )
-            }
-            if recoveryHandle != nil {
-                guard await observation.waitForReconnects(1, seconds: 30) else {
-                    throw RealAPIAcceptanceError.recoveryUnavailable
+                    await session.close()
+                    await collector.value
+                } catch {
+                    await session.close()
+                    await collector.value
+                    throw error
                 }
             }
-            try await session.endStream()
             guard await observation.waitForUsableOutput(seconds: 60) else {
                 throw RealAPIAcceptanceError.usableOutputUnavailable
             }
-            await session.close()
-            collector.cancel()
 
             let report = try await writeReport(
                 mode: options.mode,
@@ -157,8 +175,6 @@ enum STSRealAPIAcceptanceMain {
                 operation: operation
             )
         } catch {
-            await session.close()
-            collector.cancel()
             throw error
         }
     }
@@ -214,8 +230,8 @@ enum STSRealAPIAcceptanceMain {
         chunkCount: Int,
         repeatInput: Bool,
         generationID: UInt64,
-        sourceSegmentID: UInt64,
-        sourceMediaRange: Range<Double>,
+        sourceBindings: [RealAPISourceBinding],
+        totalChunkCount: Int,
         session: ResilientTranslationSession,
         resumeObservation: RealAPIObservation? = nil
     ) async throws -> AudioStreamProgress {
@@ -241,13 +257,18 @@ enum STSRealAPIAcceptanceMain {
                 }
             }
 
+            let bindingIndex = min(
+                sourceBindings.count - 1,
+                index * sourceBindings.count / totalChunkCount
+            )
+            let binding = sourceBindings[bindingIndex]
             let chunk = TranslationInput(
                 pcm: pcm,
                 sampleRate: 16_000,
                 channelCount: 1,
                 bitsPerSample: 16,
-                mediaRange: sourceMediaRange,
-                segmentID: sourceSegmentID,
+                mediaRange: binding.mediaRange,
+                segmentID: binding.segmentID,
                 generationID: generationID
             )
             try await sendWithRecoveryBudget(chunk, session: session)
@@ -268,23 +289,24 @@ enum STSRealAPIAcceptanceMain {
     private static func streamUntilResumeHandle(
         _ input: Data,
         bytesPerChunk: Int,
+        startChunkIndex: Int,
         maximumSeconds: Int,
         repeatInput: Bool,
         generationID: UInt64,
-        sourceSegmentID: UInt64,
-        sourceMediaRange: Range<Double>,
+        sourceBindings: [RealAPISourceBinding],
+        totalChunkCount: Int,
         session: ResilientTranslationSession,
         observation: RealAPIObservation
     ) async throws -> ResumeWarmup {
         let progress = try await streamRealtimeAudio(
             input,
             bytesPerChunk: bytesPerChunk,
-            startChunkIndex: 0,
+            startChunkIndex: startChunkIndex,
             chunkCount: maximumSeconds * 10,
             repeatInput: repeatInput,
             generationID: generationID,
-            sourceSegmentID: sourceSegmentID,
-            sourceMediaRange: sourceMediaRange,
+            sourceBindings: sourceBindings,
+            totalChunkCount: totalChunkCount,
             session: session,
             resumeObservation: observation
         )
@@ -440,10 +462,28 @@ private struct AcceptanceOptions {
     }
 }
 
+struct RealAPISourceBinding: Equatable, Sendable {
+    let segmentID: UInt64
+    let mediaRange: Range<Double>
+
+    static func covering(durationSeconds: Int) -> [RealAPISourceBinding] {
+        let duration = Double(durationSeconds)
+        return (0..<3).map { index in
+            let lowerBound = duration * Double(index) / 3
+            let upperBound = duration * Double(index + 1) / 3
+            return RealAPISourceBinding(
+                segmentID: UInt64(index + 1),
+                mediaRange: lowerBound..<upperBound
+            )
+        }
+    }
+}
+
 actor RealAPIObservation {
     private let generationID: UInt64
-    private let sourceSegmentID: UInt64
-    private let sourceMediaRange: Range<Double>
+    private let sourceBindings: [RealAPISourceBinding]
+    private var observedSourceBindingIndexes: Set<Int> = []
+    private var highestSourceBindingIndex = 0
     private var resumeHandle: String?
     private var ephemeralTokenSucceeded = false
     private var reconnectCount = 0
@@ -468,8 +508,16 @@ actor RealAPIObservation {
         sourceMediaRange: Range<Double>
     ) {
         self.generationID = generationID
-        self.sourceSegmentID = sourceSegmentID
-        self.sourceMediaRange = sourceMediaRange
+        sourceBindings = [RealAPISourceBinding(
+            segmentID: sourceSegmentID,
+            mediaRange: sourceMediaRange
+        )]
+    }
+
+    init(generationID: UInt64, sourceBindings: [RealAPISourceBinding]) {
+        precondition(!sourceBindings.isEmpty)
+        self.generationID = generationID
+        self.sourceBindings = sourceBindings
     }
 
     func recordEphemeralTokenSuccess() {
@@ -492,8 +540,14 @@ actor RealAPIObservation {
         case let .output(output):
             outputCount += 1
             outputResponseSequences.append(output.responseSequence)
-            if output.sourceSegmentID != sourceSegmentID
-                || output.sourceMediaRange != sourceMediaRange {
+            let bindingIndex = sourceBindings.firstIndex {
+                output.sourceSegmentID == $0.segmentID
+                    && output.sourceMediaRange == $0.mediaRange
+            }
+            if let bindingIndex, bindingIndex >= highestSourceBindingIndex {
+                highestSourceBindingIndex = bindingIndex
+                observedSourceBindingIndexes.insert(bindingIndex)
+            } else {
                 invalidSourceBindingCount += 1
             }
             if output.sampleRate != 24_000
@@ -551,6 +605,14 @@ actor RealAPIObservation {
         return false
     }
 
+    func waitForSourceBinding(_ index: Int, seconds: Int) async -> Bool {
+        for _ in 0..<(seconds * 10) {
+            if observedSourceBindingIndexes.contains(index) { return true }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return observedSourceBindingIndexes.contains(index)
+    }
+
     func snapshot() -> RealAPIObservationSnapshot {
         RealAPIObservationSnapshot(
             ephemeralTokenSucceeded: ephemeralTokenSucceeded,
@@ -558,6 +620,8 @@ actor RealAPIObservation {
             outputCount: outputCount,
             outputResponseSequences: outputResponseSequences,
             invalidSourceBindingCount: invalidSourceBindingCount,
+            sourceBindingCoverageComplete:
+                observedSourceBindingIndexes.count == sourceBindings.count,
             invalidOutputFormatCount: invalidOutputFormatCount,
             nonemptyInputTranscriptionCount: nonemptyInputTranscriptionCount,
             nonemptyOutputTranscriptionCount: nonemptyOutputTranscriptionCount,
@@ -579,6 +643,7 @@ struct RealAPIObservationSnapshot {
     let outputCount: Int
     let outputResponseSequences: [UInt64]
     let invalidSourceBindingCount: Int
+    var sourceBindingCoverageComplete = true
     let invalidOutputFormatCount: Int
     let nonemptyInputTranscriptionCount: Int
     let nonemptyOutputTranscriptionCount: Int
@@ -649,7 +714,8 @@ struct RealAPIAcceptanceReport: Encodable {
             "sequence_integrity": Self.hasContinuousSequenceIntegrity(
                 snapshot.outputResponseSequences
             ),
-            "source_binding_valid": snapshot.invalidSourceBindingCount == 0,
+            "source_binding_valid": snapshot.invalidSourceBindingCount == 0
+                && snapshot.sourceBindingCoverageComplete,
             "generation_isolation": snapshot.wrongGenerationCount == 0,
             "no_translation_faults": snapshot.faultCount == 0 && !snapshot.streamFailed,
         ]

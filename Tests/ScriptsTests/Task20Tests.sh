@@ -61,6 +61,21 @@ fi
 [[ ! -e "$TMP/configure-empty/.env" ]] || \
   fail "configure-api-key wrote dotenv after rejecting an empty API key"
 
+for invalid_api_key in 'contains space' 'contains/slash' 'contains:colon'; do
+  invalid_root="$TMP/configure-invalid-${invalid_api_key//[^A-Za-z]/-}"
+  invalid_output="$invalid_root.out"
+  if printf '%s\n' "$invalid_api_key" | STS_IINA_DATA_ROOT="$invalid_root" \
+    "$ROOT/scripts/configure-api-key.sh" >"$invalid_output" 2>&1
+  then
+    fail "configure-api-key accepted a value rejected by DotEnvCredentialStore"
+  fi
+  [[ ! -e "$invalid_root/.env" ]] || \
+    fail "configure-api-key wrote dotenv after rejecting literal grammar"
+  if grep -Fq "$invalid_api_key" "$invalid_output"; then
+    fail "configure-api-key echoed an invalid credential"
+  fi
+done
+
 export STS_IINA_DATA_ROOT="$TMP/plugin-data"
 mkdir -p "$STS_IINA_DATA_ROOT"
 chmod 700 "$STS_IINA_DATA_ROOT"
@@ -419,58 +434,4 @@ if grep -Fq '"response_completion_observed"' "$ROOT/scripts/run-acceptance.sh"; 
 fi
 grep -Fq 'strict_smoke_checks' "$ROOT/scripts/run-acceptance.sh" || \
   fail "final acceptance must reject pre-hardening smoke reports"
-python3 - "$ROOT/Sources/STSRealAPIAcceptance/main.swift" <<'PY'
-import pathlib
-import sys
-
-source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-smoke = source.index("if options.mode == .smoke")
-warmup = source.index("streamUntilResumeHandle(", smoke)
-recovery_group = source.index("withThrowingTaskGroup(of: SmokeOperation.self)", warmup)
-resume = source.index("resumeWithLatestHandle(", recovery_group)
-remaining_stream = source.index("streamRealtimeAudio(", resume)
-await_group = source.index("while let operation = try await group.next()", remaining_stream)
-assert warmup < recovery_group < resume < remaining_stream < await_group, (
-    "smoke recovery and PCM streaming must run concurrently"
-)
-assert "maximumSeconds: min(60, options.durationSeconds)" in source
-assert "seconds: 45" in source
-assert "candidate != handle" in source
-assert "resumeHandleSupersededDuringRecovery" in source
-assert "clock.sleep(until: deadline)" in source
-assert "responseCompletionWaitSeconds" not in source
-assert "waitForCompletedResponses" not in source
-assert "responseCompletionUnavailable" not in source
-assert "expectedCompletionSequences" not in source
-assert '"response_completion_observed"' not in source
-assert '"source_binding_valid"' in source
-assert "segmentID: sourceSegmentID" in source
-assert "mediaRange: sourceMediaRange" in source
-
-operation = source.index("let operation: () async throws -> Void")
-handler = source.index("try await withFailureReport(", operation)
-cleanup = source.index("        } catch {", handler)
-cleanup_end = source.index("\n        }\n    }", cleanup)
-production_wiring = source[handler:cleanup_end]
-assert "operation: operation" in production_wiring
-assert production_wiring.index("await session.close()") < production_wiring.index(
-    "collector.cancel()"
-) < production_wiring.index("throw error")
-assert 'Redactor().redact("sts-real-api-acceptance: \\(error)\\n")' in source
-assert "Foundation.exit(EXIT_FAILURE)" in source
-PY
-
-python3 - "$ROOT/Sources/STSService/ProductionAudioPipeline.swift" <<'PY'
-import pathlib
-import sys
-
-source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-translate = source.index("private func translate(")
-output = source.index("var output = Data()", translate)
-end_stream = source.index("try await engine.endStream()", translate, output)
-assert translate < end_stream < output, (
-    "each bounded dialogue segment must flush Gemini before awaiting output"
-)
-PY
-
 printf 'Task 20 script tests passed\n'

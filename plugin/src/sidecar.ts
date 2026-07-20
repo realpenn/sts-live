@@ -79,14 +79,19 @@ export class SidecarManager implements SidecarManagerPort {
 
   async configureAPIKey(): Promise<boolean> {
     if (!this.options.utils.fileInPath(this.binaryPath)) return false;
-    const result = await this.options.utils.exec(
-      this.binaryPath,
-      ["--configure-api-key", "--data-root", this.dataRootPath],
-      undefined,
-      (chunk) => this.options.log("info", this.redactor.redact(chunk)),
-      (chunk) => this.options.log("error", this.redactor.redact(chunk)),
-    );
-    return result.status === 0;
+    try {
+      const result = await this.options.utils.exec(
+        this.binaryPath,
+        ["--configure-api-key", "--data-root", this.dataRootPath],
+        undefined,
+        (chunk) => this.options.log("info", this.redactor.redact(chunk)),
+        (chunk) => this.options.log("error", this.redactor.redact(chunk)),
+      );
+      return result.status === 0;
+    } catch (error) {
+      this.options.log("error", this.redactor.redact(errorMessage(error)));
+      return false;
+    }
   }
 
   start(): Promise<SidecarHandle> {

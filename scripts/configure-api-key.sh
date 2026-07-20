@@ -23,6 +23,10 @@ IFS= read -r -s api_key
 printf '\n' >&2
 [[ -n "$api_key" && "$api_key" != *$'\n'* ]] || \
   die "API key cannot be empty or multiline"
+[[ "$api_key" =~ ^[A-Za-z0-9._-]+$ ]] || {
+  api_key=''
+  die "API key must use only ASCII letters, digits, '-', '.', or '_'"
+}
 if [[ ! -t 0 ]]; then
   trailing_input=''
   if IFS= read -r -s trailing_input || [[ -n "$trailing_input" ]]; then

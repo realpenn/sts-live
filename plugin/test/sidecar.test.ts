@@ -76,6 +76,25 @@ describe("SidecarManager", () => {
     await expect(manager.configureAPIKey()).resolves.toBe(false);
   });
 
+  it("redacts and reports false when the configuration process cannot launch", async () => {
+    const logs: string[] = [];
+    const utils = utilities({
+      exec: vi.fn(async () => {
+        throw new Error("Authorization: Bearer configure-secret");
+      }),
+    });
+    const manager = new SidecarManager({
+      utils,
+      files: fileSystem(),
+      health: { check: vi.fn() },
+      wait: vi.fn(),
+      log: (_level, message) => logs.push(message),
+    });
+
+    await expect(manager.configureAPIKey()).resolves.toBe(false);
+    expect(logs).toEqual(["Authorization: Bearer [REDACTED]"]);
+  });
+
   it("reports a stable error when the installed binary is missing", async () => {
     const manager = new SidecarManager({
       utils: utilities({ fileInPath: () => false }),

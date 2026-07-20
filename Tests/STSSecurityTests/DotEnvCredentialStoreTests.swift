@@ -46,6 +46,19 @@ struct DotEnvCredentialStoreTests {
         }
     }
 
+    @Test func erasesExtractedCredentialWhenTrailingAssignmentIsInvalid() throws {
+        var extracted = ContiguousArray<UInt8>()
+
+        #expect(throws: DotEnvCredentialStoreError.self) {
+            _ = try DotEnvCredentialStore.parse(
+                Data("GEMINI_API_KEY=first-key\nINVALID=trailing\n".utf8),
+                extractedValue: &extracted
+            )
+        }
+
+        #expect(extracted.isEmpty)
+    }
+
     @Test func rejectsWidePermissionsAndSymbolicLinks() throws {
         let fixture = try DotEnvFixture(contents: "GEMINI_API_KEY=test-key\n")
         defer { fixture.remove() }

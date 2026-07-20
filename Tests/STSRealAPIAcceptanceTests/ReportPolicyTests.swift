@@ -112,3 +112,78 @@ import Testing
 }
 
 private final class SentinelError: Error, @unchecked Sendable {}
+
+@Test func sourceBindingsCoverTheRunWithThreeNonoverlappingRanges() {
+    let bindings = RealAPISourceBinding.covering(durationSeconds: 180)
+
+    #expect(bindings == [
+        RealAPISourceBinding(segmentID: 1, mediaRange: 0..<60),
+        RealAPISourceBinding(segmentID: 2, mediaRange: 60..<120),
+        RealAPISourceBinding(segmentID: 3, mediaRange: 120..<180),
+    ])
+}
+
+@Test func sourceBindingRequiresAllSubmittedSegmentsInOrder() async {
+    let bindings = [
+        RealAPISourceBinding(segmentID: 11, mediaRange: 0..<60),
+        RealAPISourceBinding(segmentID: 12, mediaRange: 60..<120),
+        RealAPISourceBinding(segmentID: 13, mediaRange: 120..<180),
+    ]
+    let observation = RealAPIObservation(generationID: 1, sourceBindings: bindings)
+
+    await observation.record(outputEvent(binding: bindings[0], sequence: 1))
+    await observation.record(outputEvent(binding: bindings[2], sequence: 2))
+    await observation.record(outputEvent(binding: bindings[1], sequence: 3))
+
+    let snapshot = await observation.snapshot()
+    #expect(snapshot.invalidSourceBindingCount == 1)
+    #expect(!snapshot.sourceBindingCoverageComplete)
+    let report = RealAPIAcceptanceReport(
+        mode: .diagnostic,
+        durationSeconds: 180,
+        configuration: .japaneseToSimplifiedChinese(generationID: 1),
+        snapshot: snapshot
+    )
+    #expect(report.checks["source_binding_valid"] == false)
+}
+
+@Test func sourceBindingPassesOnlyAfterEverySubmittedSegmentIsObserved() async {
+    let bindings = [
+        RealAPISourceBinding(segmentID: 11, mediaRange: 0..<60),
+        RealAPISourceBinding(segmentID: 12, mediaRange: 60..<120),
+        RealAPISourceBinding(segmentID: 13, mediaRange: 120..<180),
+    ]
+    let observation = RealAPIObservation(generationID: 1, sourceBindings: bindings)
+    for (index, binding) in bindings.enumerated() {
+        await observation.record(outputEvent(
+            binding: binding,
+            sequence: UInt64(index + 1)
+        ))
+    }
+
+    let snapshot = await observation.snapshot()
+    #expect(snapshot.invalidSourceBindingCount == 0)
+    #expect(snapshot.sourceBindingCoverageComplete)
+    let report = RealAPIAcceptanceReport(
+        mode: .diagnostic,
+        durationSeconds: 180,
+        configuration: .japaneseToSimplifiedChinese(generationID: 1),
+        snapshot: snapshot
+    )
+    #expect(report.checks["source_binding_valid"] == true)
+}
+
+private func outputEvent(
+    binding: RealAPISourceBinding,
+    sequence: UInt64
+) -> TranslationEvent {
+    .output(TranslationOutput(
+        generationID: 1,
+        sourceSegmentID: binding.segmentID,
+        sourceMediaRange: binding.mediaRange,
+        responseSequence: sequence,
+        pcm: Data([0, 0]),
+        inputTranscription: .partial("input"),
+        outputTranscription: .partial("output")
+    ))
+}

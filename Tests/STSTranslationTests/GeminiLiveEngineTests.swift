@@ -239,14 +239,13 @@ struct GeminiLiveEngineTests {
         }
     }
 
-    @Test func endStreamQuietDrainCompletesContinuousResponseAndAdvancesBinding() async throws {
+    @Test func endStreamDoesNotFabricateCompletionBeforeDelayedFirstOutput() async throws {
         try await withServer(.normal) { fake in
             let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
             let engine = GeminiLiveEngine(
                 endpoint: fake.endpoint,
                 tokens: fake.tokenBroker(),
-                transport: ScriptedGeminiTransport(connections: [connection]),
-                endStreamQuietPeriod: .milliseconds(10)
+                transport: ScriptedGeminiTransport(connections: [connection])
             )
             let recorder = TranslationEventRecorder()
             let collector = record(engine.events(), into: recorder)
@@ -257,49 +256,29 @@ struct GeminiLiveEngineTests {
                 segmentID: 3_701,
                 generationID: 37
             ))
-            try await engine.sendAudio(.silence(
-                mediaRange: 7.4..<7.8,
-                segmentID: 3_702,
-                generationID: 37
-            ))
-
+            try await engine.endStream()
+            await Task.yield()
+            #expect(!(await recorder.allEvents).contains {
+                if case .responseCompleted = $0 { true } else { false }
+            })
             connection.deliver(lateResponseDataMessage())
             await recorder.waitForOutputCount(1)
-            try await engine.endStream()
-
-            _ = try #require(await eventuallyEvent(in: recorder) {
-                $0 == .responseCompleted(
-                    generationID: 37,
-                    responseSequence: 1,
-                    reason: .normal
-                )
+            #expect(await recorder.outputs.first?.sourceSegmentID == 3_701)
+            #expect(!(await recorder.allEvents).contains {
+                if case .responseCompleted = $0 { true } else { false }
             })
-            connection.deliver(lateResponseDataMessage())
-            await recorder.waitForOutputCount(3)
-            try await engine.endStream()
-            _ = try #require(await eventuallyEvent(in: recorder) {
-                $0 == .responseCompleted(
-                    generationID: 37,
-                    responseSequence: 2,
-                    reason: .normal
-                )
-            })
-            let outputs = await recorder.outputs
-            #expect(outputs.last?.sourceSegmentID == 3_702)
-            #expect(outputs.last?.responseSequence == 2)
             await engine.close()
             collector.cancel()
         }
     }
 
-    @Test func endStreamQuietDrainCompletesQueuedBindingWithoutServerOutput() async throws {
+    @Test func onlyServerTurnCompleteFinishesTheResponseAfterEndStream() async throws {
         try await withServer(.normal) { fake in
             let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
             let engine = GeminiLiveEngine(
                 endpoint: fake.endpoint,
                 tokens: fake.tokenBroker(),
-                transport: ScriptedGeminiTransport(connections: [connection]),
-                endStreamQuietPeriod: .milliseconds(10)
+                transport: ScriptedGeminiTransport(connections: [connection])
             )
             let recorder = TranslationEventRecorder()
             let collector = record(engine.events(), into: recorder)
@@ -313,6 +292,16 @@ struct GeminiLiveEngineTests {
 
             try await engine.endStream()
 
+            await Task.yield()
+            #expect(!(await recorder.allEvents).contains {
+                if case .responseCompleted = $0 { true } else { false }
+            })
+            #expect(await recorder.outputs.isEmpty)
+            connection.deliver(normalOutputMessage())
+            await recorder.waitForOutputCount(1)
+            let output = try #require(await recorder.outputs.last)
+            #expect(output.sourceSegmentID == 3_801)
+            #expect(output.responseSequence == 1)
             _ = try #require(await eventuallyEvent(in: recorder) {
                 $0 == .responseCompleted(
                     generationID: 38,
@@ -320,18 +309,6 @@ struct GeminiLiveEngineTests {
                     reason: .normal
                 )
             })
-            #expect(await recorder.outputs.isEmpty)
-
-            try await engine.sendAudio(.silence(
-                mediaRange: 8.4..<8.8,
-                segmentID: 3_802,
-                generationID: 38
-            ))
-            connection.deliver(normalOutputMessage())
-            await recorder.waitForOutputCount(1)
-            let output = try #require(await recorder.outputs.last)
-            #expect(output.sourceSegmentID == 3_802)
-            #expect(output.responseSequence == 2)
             await engine.close()
             collector.cancel()
         }
@@ -348,8 +325,7 @@ struct GeminiLiveEngineTests {
             let engine = GeminiLiveEngine(
                 endpoint: fake.endpoint,
                 tokens: fake.tokenBroker(),
-                transport: ScriptedGeminiTransport(connections: [connection]),
-                endStreamQuietPeriod: .milliseconds(20)
+                transport: ScriptedGeminiTransport(connections: [connection])
             )
             let recorder = TranslationEventRecorder()
             let collector = record(engine.events(), into: recorder)
