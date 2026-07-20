@@ -10,6 +10,9 @@ fail() {
   exit 1
 }
 
+grep -Eq 'brew install .*ripgrep' "$ROOT/.github/workflows/ci.yml" || \
+  fail "packaging CI does not install ripgrep required by security-scan.sh"
+
 dry_run="$({
   HOME="$TMP/home" "$ROOT/scripts/install-local.sh" --dry-run
 } 2>&1)"

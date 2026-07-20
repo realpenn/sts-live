@@ -71,7 +71,7 @@ jobs:
           cache-dependency-path: plugin/package-lock.json
       - name: Install packaging runtimes
         run: |
-          brew install shellcheck
+          brew install shellcheck ripgrep
           if [[ ! -x /opt/homebrew/bin/ffmpeg || ! -x /opt/homebrew/bin/ffprobe ]]; then
             brew install ffmpeg
           fi
