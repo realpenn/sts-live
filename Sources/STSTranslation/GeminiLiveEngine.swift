@@ -37,6 +37,7 @@ public actor GeminiLiveEngine: TranslationEngine {
     private var segmentChunkCounts: [UInt64: Int] = [:]
     private var responseSequence: UInt64 = 0
     private var emittedEventCount: UInt64 = 0
+    private var eventStreamTerminated = false
     private var handoffFrozen = false
     private var handoffWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -68,6 +69,7 @@ public actor GeminiLiveEngine: TranslationEngine {
     deinit {
         receiveTask?.cancel()
         connection?.close()
+        eventStreamTerminated = true
         continuation.finish()
     }
 
@@ -139,8 +141,11 @@ public actor GeminiLiveEngine: TranslationEngine {
         resumeHandoffWaiters()
     }
 
-    fileprivate func currentEmittedEventCount() -> UInt64 {
-        emittedEventCount
+    func currentActivitySnapshot() -> TranslationEngineCandidateActivitySnapshot {
+        TranslationEngineCandidateActivitySnapshot(
+            emittedEventCount: emittedEventCount,
+            streamTerminated: eventStreamTerminated
+        )
     }
 
     public func sendAudio(_ chunk: TranslationInput) async throws {
@@ -214,6 +219,7 @@ public actor GeminiLiveEngine: TranslationEngine {
         connectionEpoch &+= 1
         closeConnection()
         configuration = nil
+        eventStreamTerminated = true
         continuation.finish()
     }
 
@@ -689,8 +695,8 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
         )
         return TranslationEngineCandidate(
             engine: engine,
-            currentEmittedEventCount: {
-                await engine.currentEmittedEventCount()
+            currentActivitySnapshot: {
+                await engine.currentActivitySnapshot()
             },
             prepareForPromotion: { sequence in
                 await promotion.prepare(afterResponseSequence: sequence)

@@ -34,20 +34,41 @@ public struct TranslationHandoffWatermark: Equatable, Sendable {
     }
 }
 
+/// A single linearized view of activity already published by a candidate source.
+public struct TranslationEngineCandidateActivitySnapshot: Equatable, Sendable {
+    /// The absolute event count, including the predecessor checkpoint count.
+    public let emittedEventCount: UInt64
+    /// Whether `events()` finished normally or by throwing before this snapshot.
+    public let streamTerminated: Bool
+
+    public init(emittedEventCount: UInt64, streamTerminated: Bool) {
+        self.emittedEventCount = emittedEventCount
+        self.streamTerminated = streamTerminated
+    }
+}
+
 public struct TranslationEngineCandidate: Sendable {
     let engine: any TranslationEngine
-    private let emittedEventCountProvider: @Sendable () async -> UInt64
+    private let activitySnapshotProvider:
+        @Sendable () async -> TranslationEngineCandidateActivitySnapshot
     private let preparation: CandidatePreparation
 
+    /// Creates a promotable engine candidate.
+    ///
+    /// `currentActivitySnapshot` must take one linearized source snapshot. Its
+    /// event count is absolute and monotonically includes any predecessor
+    /// checkpoint count; `streamTerminated` is true when `events()` finished
+    /// normally or by throwing before that same snapshot point.
     public init(
         engine: any TranslationEngine,
-        currentEmittedEventCount: @escaping @Sendable () async -> UInt64,
+        currentActivitySnapshot: @escaping @Sendable () async
+            -> TranslationEngineCandidateActivitySnapshot,
         prepareForPromotion: @escaping @Sendable (UInt64) async -> TranslationHandoffWatermark,
         commitPromotion: @escaping @Sendable () async -> Void = {},
         cancelPromotion: @escaping @Sendable () async -> Void = {}
     ) {
         self.engine = engine
-        emittedEventCountProvider = currentEmittedEventCount
+        activitySnapshotProvider = currentActivitySnapshot
         preparation = CandidatePreparation(
             prepare: prepareForPromotion,
             commit: commitPromotion,
@@ -69,8 +90,8 @@ public struct TranslationEngineCandidate: Sendable {
         await preparation.cancel()
     }
 
-    func currentEmittedEventCount() async -> UInt64 {
-        await emittedEventCountProvider()
+    func currentActivitySnapshot() async -> TranslationEngineCandidateActivitySnapshot {
+        await activitySnapshotProvider()
     }
 }
 
@@ -143,6 +164,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     private var highestCompletedResponseSequence: UInt64 = 0
     private var receivedEventCount: UInt64 = 0
     private var processedEventCount: UInt64 = 0
+    private var processedStreamTerminationConnectionIDs: Set<UInt64> = []
     private var currentSequenceEvents: [TranslationEvent] = []
     private var pendingResponseEvents: [UInt64: [TranslationEvent]] = [:]
 
@@ -205,6 +227,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         highestCompletedResponseSequence = 0
         receivedEventCount = 0
         processedEventCount = 0
+        processedStreamTerminationConnectionIDs.removeAll(keepingCapacity: true)
         currentSequenceEvents.removeAll(keepingCapacity: true)
         pendingResponseEvents.removeAll(keepingCapacity: true)
         latestHandle = nil
@@ -364,6 +387,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         highestCompletedResponseSequence = 0
         receivedEventCount = 0
         processedEventCount = 0
+        processedStreamTerminationConnectionIDs.removeAll(keepingCapacity: true)
         let drainWaiters = handoffDrainWaiters
         handoffDrainWaiters.removeAll()
         drainWaiters.forEach { $0.continuation.resume() }
@@ -471,7 +495,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             id: nextConnectionID,
             candidate: candidate,
             replayFloor: replayFloor,
-            replayEventsAtFloor: replayEventsAtFloor
+            remainingReplayEventsAtFloor: replayEventsAtFloor
         )
         active = connection
         installingConnectionID = old == nil ? nil : connection.id
@@ -495,10 +519,11 @@ public actor ResilientTranslationSession: TranslationEngine {
                 throw TranslationEngineError.setupRejected
             }
             unhealthyConnectionIDs.remove(old.id)
-            let emittedEventCount = await candidate.currentEmittedEventCount()
+            processedStreamTerminationConnectionIDs.remove(old.id)
+            let activitySnapshot = await candidate.currentActivitySnapshot()
             await waitForCandidateDrain(
                 connectionID: connection.id,
-                throughEmittedEventCount: emittedEventCount,
+                through: activitySnapshot,
                 lifecycle: expectedLifecycle
             )
             guard
@@ -589,16 +614,16 @@ public actor ResilientTranslationSession: TranslationEngine {
             receive(
                 event,
                 responseSequence: output.responseSequence,
-                replayFloor: active.replayFloor,
-                replayEventsAtFloor: active.replayEventsAtFloor
+                connectionID: connectionID,
+                replayFloor: active.replayFloor
             )
 
         case let .responseCompleted(_, responseSequence, _):
             receive(
                 event,
                 responseSequence: responseSequence,
-                replayFloor: active.replayFloor,
-                replayEventsAtFloor: active.replayEventsAtFloor
+                connectionID: connectionID,
+                replayFloor: active.replayFloor
             )
 
         case let .session(_, sessionEvent):
@@ -660,12 +685,14 @@ public actor ResilientTranslationSession: TranslationEngine {
     private func receive(
         _ event: TranslationEvent,
         responseSequence sequence: UInt64,
-        replayFloor: UInt64,
-        replayEventsAtFloor: [TranslationEvent]
+        connectionID: UInt64,
+        replayFloor: UInt64
     ) {
         guard sequence > highestCompletedResponseSequence else { return }
         guard sequence >= replayFloor else { return }
-        if sequence == replayFloor, replayEventsAtFloor.contains(event) { return }
+        if sequence == replayFloor, consumeReplayOccurrence(event, from: connectionID) {
+            return
+        }
         if sequence < highestResponseSequence { return }
         if sequence == highestResponseSequence {
             yieldCurrentSequence(event)
@@ -680,6 +707,20 @@ public actor ResilientTranslationSession: TranslationEngine {
         yieldCurrentSequence(event)
         highestResponseSequence = sequence
         flushPendingResponseEvents()
+    }
+
+    private func consumeReplayOccurrence(
+        _ event: TranslationEvent,
+        from connectionID: UInt64
+    ) -> Bool {
+        guard
+            var active,
+            active.id == connectionID,
+            let index = active.remainingReplayEventsAtFloor.firstIndex(of: event)
+        else { return false }
+        active.remainingReplayEventsAtFloor.remove(at: index)
+        self.active = active
+        return true
     }
 
     private func flushPendingResponseEvents() {
@@ -703,7 +744,6 @@ public actor ResilientTranslationSession: TranslationEngine {
             return
         }
         guard sequence > highestCompletedResponseSequence else { return }
-        guard !currentSequenceEvents.contains(event) else { return }
         currentSequenceEvents.append(event)
         continuation.yield(event)
         if case .responseCompleted = event {
@@ -726,6 +766,9 @@ public actor ResilientTranslationSession: TranslationEngine {
             .disconnected
         ))
         await startRecovery(for: .fault)
+        guard lifecycle == expectedLifecycle else { return }
+        processedStreamTerminationConnectionIDs.insert(connectionID)
+        resumeCandidateDrainWaiters()
     }
 
     private func scheduleRotation(
@@ -1083,18 +1126,22 @@ public actor ResilientTranslationSession: TranslationEngine {
 
     private func waitForCandidateDrain(
         connectionID: UInt64,
-        throughEmittedEventCount emittedEventCount: UInt64,
+        through activitySnapshot: TranslationEngineCandidateActivitySnapshot,
         lifecycle expectedLifecycle: UInt64
     ) async {
         guard
             lifecycle == expectedLifecycle,
             configuration != nil,
             active?.id == connectionID,
-            processedEventCount < emittedEventCount
+            !candidateDrainSatisfied(
+                connectionID: connectionID,
+                activitySnapshot: activitySnapshot
+            )
         else { return }
         await withCheckedContinuation { continuation in
             candidateDrainWaiters.append(CandidateDrainWaiter(
-                emittedEventCount: emittedEventCount,
+                connectionID: connectionID,
+                activitySnapshot: activitySnapshot,
                 continuation: continuation
             ))
         }
@@ -1102,12 +1149,27 @@ public actor ResilientTranslationSession: TranslationEngine {
 
     private func resumeCandidateDrainWaiters() {
         let ready = candidateDrainWaiters.filter {
-            processedEventCount >= $0.emittedEventCount
+            candidateDrainSatisfied(
+                connectionID: $0.connectionID,
+                activitySnapshot: $0.activitySnapshot
+            )
         }
         candidateDrainWaiters.removeAll {
-            processedEventCount >= $0.emittedEventCount
+            candidateDrainSatisfied(
+                connectionID: $0.connectionID,
+                activitySnapshot: $0.activitySnapshot
+            )
         }
         ready.forEach { $0.continuation.resume() }
+    }
+
+    private func candidateDrainSatisfied(
+        connectionID: UInt64,
+        activitySnapshot: TranslationEngineCandidateActivitySnapshot
+    ) -> Bool {
+        guard processedEventCount >= activitySnapshot.emittedEventCount else { return false }
+        return !activitySnapshot.streamTerminated
+            || processedStreamTerminationConnectionIDs.contains(connectionID)
     }
 
     private func resumeHandoffDrainWaiters(for connectionID: UInt64) {
@@ -1192,7 +1254,7 @@ private struct ActiveConnection: Sendable {
     let id: UInt64
     let candidate: TranslationEngineCandidate
     let replayFloor: UInt64
-    let replayEventsAtFloor: [TranslationEvent]
+    var remainingReplayEventsAtFloor: [TranslationEvent]
 }
 
 private struct StoredResumeHandle: Equatable, Sendable {
@@ -1209,7 +1271,8 @@ private struct HandoffDrainWaiter: Sendable {
 }
 
 private struct CandidateDrainWaiter: Sendable {
-    let emittedEventCount: UInt64
+    let connectionID: UInt64
+    let activitySnapshot: TranslationEngineCandidateActivitySnapshot
     let continuation: CheckedContinuation<Void, Never>
 }
 

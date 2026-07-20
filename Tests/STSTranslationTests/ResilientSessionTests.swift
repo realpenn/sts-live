@@ -126,7 +126,7 @@ struct ResilientSessionTests {
         let closeGate = AsyncGate()
         let old = ScriptedTranslationEngine(closeGate: closeGate)
         let failedCandidate = ScriptedTranslationEngine(
-            releaseHeldEventsOnEventCountRead: true
+            releaseHeldEventsOnActivitySnapshotRead: true
         )
         let replacement = ScriptedTranslationEngine()
         let factory = ScriptedEngineFactory(
@@ -236,7 +236,7 @@ struct ResilientSessionTests {
         let replacementSetupGate = CancellationGate()
         let old = ScriptedTranslationEngine(closeGate: closeGate)
         let failedCandidate = ScriptedTranslationEngine(
-            releaseHeldEventsOnEventCountRead: true
+            releaseHeldEventsOnActivitySnapshotRead: true
         )
         let replacement = ScriptedTranslationEngine()
         let factory = ScriptedEngineFactory(
@@ -300,7 +300,7 @@ struct ResilientSessionTests {
         let closeGate = AsyncGate()
         let old = ScriptedTranslationEngine(closeGate: closeGate)
         let failedCandidate = ScriptedTranslationEngine(
-            releaseHeldEventsOnEventCountRead: true
+            releaseHeldEventsOnActivitySnapshotRead: true
         )
         let replacement = ScriptedTranslationEngine()
         let factory = ScriptedEngineFactory(
@@ -362,6 +362,145 @@ struct ResilientSessionTests {
             .recovery(.reconnected)
         ))
         #expect(await factory.requestCount == 3)
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test(arguments: [ScriptedStreamTermination.finished, .failed])
+    fileprivate func streamTerminationDuringAutomaticInstallWindowRetriesAsAnOutage(
+        _ termination: ScriptedStreamTermination
+    ) async throws {
+        let clock = TestSessionClock()
+        let closeGate = AsyncGate()
+        let old = ScriptedTranslationEngine(closeGate: closeGate)
+        let failedCandidate = ScriptedTranslationEngine(
+            releaseHeldStreamTerminationOnActivitySnapshotRead: true
+        )
+        let replacement = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(failedCandidate),
+                .candidate(replacement),
+            ]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 53))
+        await old.emit(.session(generationID: 53, .resumableHandle("stream-window")))
+        try await recorder.waitForEvent(.session(
+            generationID: 53,
+            .resumableHandle("stream-window")
+        ))
+
+        await old.emit(.session(
+            generationID: 53,
+            .goAway(timeLeft: .seconds(9))
+        ))
+        try await factory.waitForRequestCount(2)
+        try await old.waitForCloseCount(1)
+        #expect(!(await clock.registeredDeadlines).contains(.seconds(15)))
+
+        await failedCandidate.terminateStream(termination)
+        await closeGate.open()
+
+        let retry = TranslationEvent.session(
+            generationID: 53,
+            .recovery(.reconnecting(attempt: 2, retryDelay: .milliseconds(250)))
+        )
+        let outcome = await recorder.waitForEvent {
+            $0 == retry || $0 == .session(
+                generationID: 53,
+                .recovery(.reconnected)
+            )
+        }
+        if outcome != retry {
+            await failedCandidate.releaseHeldStreamTermination()
+            await session.close()
+            collector.cancel()
+        }
+        try #require(outcome == retry)
+        #expect((await clock.registeredDeadlines).contains(.seconds(15)))
+
+        try await clock.waitForSleep(until: .milliseconds(250))
+        await clock.advance(by: .milliseconds(250))
+        try await factory.waitForRequestCount(3)
+        try await failedCandidate.waitForCloseCount(1)
+        try await recorder.waitForEvent(.session(
+            generationID: 53,
+            .recovery(.reconnected)
+        ))
+        #expect(await factory.requestCount == 3)
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func activeConnectionForwardsRepeatedEqualOutputsUntilCompletion() async throws {
+        let clock = TestSessionClock()
+        let active = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(clock: clock, plans: [.candidate(active)])
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 54))
+
+        let repeated = output(sequence: 1, generationID: 54)
+        await active.emit(.output(repeated))
+        await active.emit(.output(repeated))
+        await active.emit(.responseCompleted(
+            generationID: 54,
+            responseSequence: 1,
+            reason: .normal
+        ))
+        await active.emit(.output(repeated))
+        let barrier = TranslationEvent.session(
+            generationID: 54,
+            .resumableHandle("repeat-barrier")
+        )
+        await active.emit(barrier)
+        try await recorder.waitForEvent(barrier)
+
+        #expect(await recorder.outputs == [repeated, repeated])
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func replayFloorConsumesOnlyOneMatchingOccurrence() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .candidate(candidate)]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 55))
+
+        let repeated = output(sequence: 1, generationID: 55)
+        await old.emit(.output(repeated))
+        try await recorder.waitForOutputCount(1)
+        await old.emit(.session(generationID: 55, .resumableHandle("occurrence-replay")))
+        try await recorder.waitForEvent(.session(
+            generationID: 55,
+            .resumableHandle("occurrence-replay")
+        ))
+        await old.emit(.fault(generationID: 55, .rateLimited))
+        try await old.waitForCloseCount(1)
+
+        await candidate.emit(.output(repeated))
+        await candidate.emit(.output(repeated))
+        let barrier = TranslationEvent.session(
+            generationID: 55,
+            .resumableHandle("occurrence-barrier")
+        )
+        await candidate.emit(barrier)
+        try await recorder.waitForEvent(barrier)
+
+        #expect(await recorder.outputs == [repeated, repeated])
         await session.close()
         collector.cancel()
     }
@@ -1980,8 +2119,8 @@ private actor ScriptedEngineFactory: TranslationEngineFactory {
             let predecessor = promotedEngines[request.sessionID]
             return TranslationEngineCandidate(
                 engine: engine,
-                currentEmittedEventCount: {
-                    await engine.currentEmittedEventCount()
+                currentActivitySnapshot: {
+                    await engine.currentActivitySnapshot()
                 },
                 prepareForPromotion: { [weak self] sequence in
                     await plan.promotionAction?()
@@ -2075,6 +2214,12 @@ private struct CandidatePlan: @unchecked Sendable {
 
 private enum ScriptedFailure: Error, Sendable {
     case setup
+    case stream
+}
+
+private enum ScriptedStreamTermination: Sendable {
+    case finished
+    case failed
 }
 
 private struct CountWaiter: Sendable {
@@ -2094,24 +2239,31 @@ private actor ScriptedTranslationEngine: TranslationEngine {
     private var inputs: [TranslationInput] = []
     private var endStreams = 0
     private var emittedEvents: UInt64 = 0
+    private var streamTerminated = false
     private var configuredGenerationID: UInt64?
     private var holdsEvents = false
     private var heldEvents: [TranslationEvent] = []
     private let endStreamGate: AsyncGate?
     private let closeGate: AsyncGate?
-    private let releaseHeldEventsOnEventCountRead: Bool
+    private let releaseHeldEventsOnActivitySnapshotRead: Bool
+    private let releaseHeldStreamTerminationOnActivitySnapshotRead: Bool
+    private var pendingStreamTermination: ScriptedStreamTermination?
     private var closeWaiters: [CountWaiter] = []
     private var endStreamWaiters: [CountWaiter] = []
 
     init(
         endStreamGate: AsyncGate? = nil,
         closeGate: AsyncGate? = nil,
-        releaseHeldEventsOnEventCountRead: Bool = false
+        releaseHeldEventsOnActivitySnapshotRead: Bool = false,
+        releaseHeldStreamTerminationOnActivitySnapshotRead: Bool = false
     ) {
         self.endStreamGate = endStreamGate
         self.closeGate = closeGate
-        self.releaseHeldEventsOnEventCountRead = releaseHeldEventsOnEventCountRead
-        holdsEvents = releaseHeldEventsOnEventCountRead
+        self.releaseHeldEventsOnActivitySnapshotRead =
+            releaseHeldEventsOnActivitySnapshotRead
+        self.releaseHeldStreamTerminationOnActivitySnapshotRead =
+            releaseHeldStreamTerminationOnActivitySnapshotRead
+        holdsEvents = releaseHeldEventsOnActivitySnapshotRead
         let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
         stream = pair.stream
         continuation = pair.continuation
@@ -2141,12 +2293,18 @@ private actor ScriptedTranslationEngine: TranslationEngine {
     var endStreamCount: Int { endStreams }
     var emittedEventCount: UInt64 { emittedEvents }
 
-    func currentEmittedEventCount() -> UInt64 {
-        let count = emittedEvents
-        if releaseHeldEventsOnEventCountRead {
+    func currentActivitySnapshot() -> TranslationEngineCandidateActivitySnapshot {
+        let snapshot = TranslationEngineCandidateActivitySnapshot(
+            emittedEventCount: emittedEvents,
+            streamTerminated: streamTerminated
+        )
+        if releaseHeldEventsOnActivitySnapshotRead {
             releaseHeldEvents()
         }
-        return count
+        if releaseHeldStreamTerminationOnActivitySnapshotRead {
+            releaseHeldStreamTermination()
+        }
+        return snapshot
     }
 
     func configureGeneration(_ generationID: UInt64) {
@@ -2192,6 +2350,30 @@ private actor ScriptedTranslationEngine: TranslationEngine {
     func releaseNextHeldEvent() {
         guard !heldEvents.isEmpty else { return }
         continuation.yield(heldEvents.removeFirst())
+    }
+
+    func terminateStream(_ termination: ScriptedStreamTermination) {
+        streamTerminated = true
+        if releaseHeldStreamTerminationOnActivitySnapshotRead {
+            pendingStreamTermination = termination
+        } else {
+            finishStream(termination)
+        }
+    }
+
+    func releaseHeldStreamTermination() {
+        guard let termination = pendingStreamTermination else { return }
+        pendingStreamTermination = nil
+        finishStream(termination)
+    }
+
+    private func finishStream(_ termination: ScriptedStreamTermination) {
+        switch termination {
+        case .finished:
+            continuation.finish()
+        case .failed:
+            continuation.finish(throwing: ScriptedFailure.stream)
+        }
     }
 }
 
