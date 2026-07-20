@@ -212,7 +212,9 @@ run_real_api() {
   if [[ "$kind" == "smoke" ]]; then
     repeat_arguments+=(--repeat-input)
   fi
-  if ! /usr/bin/time -l "$runner" \
+  rm -f "$runner_report"
+  local runner_succeeded=1
+  if /usr/bin/time -l "$runner" \
       --mode "$kind" \
       "$amount_flag" "$amount" \
       --input-pcm "$input_pcm" \
@@ -220,6 +222,11 @@ run_real_api() {
       --report "$runner_report" \
       >"$runner_log" 2>"$runner_time"
   then
+    runner_succeeded=1
+  else
+    runner_succeeded=0
+  fi
+  if [[ ! -f "$runner_report" ]]; then
     if ! "$ROOT/scripts/security-scan.sh" "$runner_log" "$runner_time"; then
       write_status "FAIL" "credential-like material found in failed real API artifacts"
     else
@@ -233,7 +240,13 @@ run_real_api() {
     write_status "FAIL" "credential-like material found in real API artifacts"
     return 1
   fi
-  python3 - "$runner_report" "$runner_time" "$REPORT" "$MODE" <<'PY'
+  local synthesis_status=0
+  python3 - \
+    "$runner_report" \
+    "$runner_time" \
+    "$REPORT" \
+    "$MODE" \
+    "$runner_succeeded" <<'PY' || synthesis_status=$?
 import datetime
 import json
 import pathlib
@@ -250,6 +263,8 @@ required = {
     "transcription_received",
     "recovery_connection_valid",
     "sequence_integrity",
+    "source_binding_valid",
+    "response_completion_observed",
     "generation_isolation",
     "no_translation_faults",
 }
@@ -267,6 +282,8 @@ checks["stable_working_set_below_4gb"] = stable_upper_bound < 4 * 1024**3
 checks["peak_working_set_at_most_8gb"] = peak_working_set <= 8 * 1024**3
 required.update({"stable_working_set_below_4gb", "peak_working_set_at_most_8gb"})
 status = "PASS" if (
+    sys.argv[5] == "1"
+    and
     source.get("status") == "PASS"
     and required.issubset(checks)
     and all(checks[key] is True for key in required)
@@ -291,6 +308,9 @@ pathlib.Path(sys.argv[3]).write_text(
 if status != "PASS":
     raise SystemExit(1)
 PY
+  if [[ $runner_succeeded -ne 1 || $synthesis_status -ne 0 ]]; then
+    return 1
+  fi
 }
 
 run_measured() {
@@ -388,11 +408,12 @@ paths = [pathlib.Path(value) for value in sys.argv[1:4]]
 record_path = pathlib.Path(sys.argv[4])
 output = pathlib.Path(sys.argv[5])
 statuses = {}
+reports = {}
 for name, path in zip(("offline", "real_api_smoke", "real_api_long"), paths):
-    statuses[name] = (
-        json.loads(path.read_text(encoding="utf-8")).get("status")
-        if path.is_file() else "MISSING"
+    reports[name] = (
+        json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     )
+    statuses[name] = reports[name].get("status", "MISSING")
 
 subjective = {"status": "MISSING", "passed": 0, "required": 6}
 if record_path.is_file():
@@ -405,11 +426,15 @@ if record_path.is_file():
     if match:
         subjective = json.loads(match.group(1))["end_to_end_subjective"]
 
+strict_smoke_checks = {
+    "source_binding_valid",
+    "response_completion_observed",
+}
+smoke_checks = reports["real_api_smoke"].get("checks", {})
 checks = {
     "offline": statuses["offline"] == "PASS",
-    "real_api_smoke": statuses["real_api_smoke"] in {
-        "PASS", "NOT_RUN_MISSING_USER_CREDENTIAL"
-    },
+    "real_api_smoke": statuses["real_api_smoke"] == "PASS"
+        and all(smoke_checks.get(key) is True for key in strict_smoke_checks),
     "real_api_long": statuses["real_api_long"] == "PASS",
     "end_to_end_subjective_6_of_6":
         subjective.get("status") == "PASS"

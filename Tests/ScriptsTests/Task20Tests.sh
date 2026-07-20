@@ -71,6 +71,123 @@ assert report["status"] == "NOT_RUN_COST_NOT_CONFIRMED"
 assert report["cost_confirmation"] is False
 PY
 
+failure_root="$TMP/failure-root"
+mkdir -p \
+  "$failure_root/scripts" \
+  "$failure_root/.build/release" \
+  "$failure_root/fake-bin"
+cp "$ROOT/scripts/run-acceptance.sh" "$failure_root/scripts/run-acceptance.sh"
+cat >"$failure_root/scripts/security-scan.sh" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat >"$failure_root/fake-bin/ffmpeg" <<'EOF'
+#!/usr/bin/env bash
+output="${!#}"
+printf '\0\0' >"$output"
+EOF
+cat >"$failure_root/.build/release/sts-real-api-acceptance" <<'EOF'
+#!/usr/bin/env bash
+report=''
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == '--report' ]]; then
+    report="$2"
+    break
+  fi
+  shift
+done
+if [[ "${STS_FAKE_RUNNER_SKIP_REPORT:-0}" == '1' ]]; then
+  printf '%s\n' \
+    '1048576 maximum resident set size' \
+    '2097152 peak memory footprint' >&2
+  exit 1
+fi
+cat >"$report" <<'JSON'
+{
+  "status": "FAIL",
+  "checks": {
+    "model_valid": true,
+    "translation_direction_valid": true,
+    "input_pcm_16000_mono_s16le": true,
+    "output_pcm_24000_mono_s16le": true,
+    "ephemeral_token_valid": true,
+    "transcription_received": true,
+    "recovery_connection_valid": true,
+    "sequence_integrity": true,
+    "source_binding_valid": false,
+    "response_completion_observed": false,
+    "generation_isolation": true,
+    "no_translation_faults": true
+  },
+  "metrics": {"completed_response_count": 0}
+}
+JSON
+printf '%s\n' \
+  '1048576 maximum resident set size' \
+  '2097152 peak memory footprint' >&2
+exit 1
+EOF
+chmod +x \
+  "$failure_root/scripts/run-acceptance.sh" \
+  "$failure_root/scripts/security-scan.sh" \
+  "$failure_root/fake-bin/ffmpeg" \
+  "$failure_root/.build/release/sts-real-api-acceptance"
+: >"$failure_root/media.mkv"
+failure_report="$failure_root/outer.json"
+if STS_SECURITY_CALL_LOG="$TMP/failure-security.log" \
+  STS_REAL_API_SMOKE_MEDIA="$failure_root/media.mkv" \
+  PATH="$TMP/present-bin:$failure_root/fake-bin:/usr/bin:/bin" \
+  "$failure_root/scripts/run-acceptance.sh" \
+    --mode real-api-smoke \
+    --minutes 3 \
+    --report "$failure_report"
+then
+  fail "failed strict runner unexpectedly passed"
+fi
+python3 - "$failure_report" <<'PY'
+import json
+import sys
+
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert report["status"] == "FAIL"
+assert report["checks"]["source_binding_valid"] is False
+assert report["checks"]["response_completion_observed"] is False
+assert report["metrics"]["completed_response_count"] == 0
+PY
+
+stale_report="$failure_root/stale-outer.json"
+cat >"${stale_report%.json}.runner.json" <<'JSON'
+{
+  "status": "PASS",
+  "checks": {
+    "source_binding_valid": true,
+    "response_completion_observed": true
+  },
+  "metrics": {"completed_response_count": 99}
+}
+JSON
+if STS_SECURITY_CALL_LOG="$TMP/stale-security.log" \
+  STS_REAL_API_SMOKE_MEDIA="$failure_root/media.mkv" \
+  STS_FAKE_RUNNER_SKIP_REPORT=1 \
+  PATH="$TMP/present-bin:$failure_root/fake-bin:/usr/bin:/bin" \
+  "$failure_root/scripts/run-acceptance.sh" \
+    --mode real-api-smoke \
+    --minutes 3 \
+    --report "$stale_report"
+then
+  fail "runner crash unexpectedly reused stale PASS evidence"
+fi
+python3 - "$stale_report" <<'PY'
+import json
+import sys
+
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert report["status"] == "FAIL"
+assert report["reason"] == "real API acceptance runner failed"
+assert "checks" not in report
+assert "metrics" not in report
+PY
+
 if "$ROOT/scripts/run-acceptance.sh" --mode unknown >"$TMP/unknown.out" 2>&1; then
   fail "unknown acceptance mode was accepted"
 fi
@@ -178,5 +295,46 @@ PY
   fail "built-in real API acceptance runner source is missing"
 grep -Fq '.executable(name: "sts-real-api-acceptance"' "$ROOT/Package.swift" || \
   fail "built-in real API acceptance runner product is missing"
+grep -Fq '"source_binding_valid"' "$ROOT/scripts/run-acceptance.sh" || \
+  fail "outer real API report must retain source-binding evidence"
+grep -Fq '"response_completion_observed"' "$ROOT/scripts/run-acceptance.sh" || \
+  fail "outer real API report must retain response-completion evidence"
+grep -Fq 'strict_smoke_checks' "$ROOT/scripts/run-acceptance.sh" || \
+  fail "final acceptance must reject pre-hardening smoke reports"
+python3 - "$ROOT/Sources/STSRealAPIAcceptance/main.swift" <<'PY'
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+smoke = source.index("if options.mode == .smoke")
+warmup = source.index("streamUntilResumeHandle(", smoke)
+recovery_group = source.index("withThrowingTaskGroup(of: SmokeOperation.self)", warmup)
+resume = source.index("resumeWithLatestHandle(", recovery_group)
+remaining_stream = source.index("streamRealtimeAudio(", resume)
+await_group = source.index("while let operation = try await group.next()", remaining_stream)
+assert warmup < recovery_group < resume < remaining_stream < await_group, (
+    "smoke recovery and PCM streaming must run concurrently"
+)
+assert "recoveryDeadlineExceeded" in source
+assert "clock.sleep(until: deadline)" in source
+assert "waitForCompletedResponses(1, seconds: 10)" in source
+assert 'let expectedCompletionSequences: [UInt64] = [1]' in source
+assert '"source_binding_valid"' in source
+assert "segmentID: sourceSegmentID" in source
+assert "mediaRange: sourceMediaRange" in source
+PY
+
+python3 - "$ROOT/Sources/STSService/ProductionAudioPipeline.swift" <<'PY'
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+translate = source.index("private func translate(")
+output = source.index("var output = Data()", translate)
+end_stream = source.index("try await engine.endStream()", translate, output)
+assert translate < end_stream < output, (
+    "each bounded dialogue segment must flush Gemini before awaiting output"
+)
+PY
 
 printf 'Task 20 script tests passed\n'
