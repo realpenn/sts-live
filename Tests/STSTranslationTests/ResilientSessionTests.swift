@@ -1721,24 +1721,134 @@ struct ResilientSessionTests {
 
         var iterator = second.engine.events().makeAsyncIterator()
         _ = await second.prepareForPromotion(afterResponseSequence: 0)
+        try await second.engine.sendAudio(.silence(
+            mediaRange: 23.0..<23.1,
+            segmentID: 22_003,
+            generationID: 22
+        ))
         await second.commitPromotion()
+        secondConnection.deliver(candidateOutputMessage())
         secondConnection.deliver(candidateOutputMessage())
         secondConnection.deliver(candidateOutputMessage())
         let firstOutput = try await nextResilientOutput(from: &iterator)
         let secondOutput = try await nextResilientOutput(from: &iterator)
-        #expect([firstOutput.sourceSegmentID, secondOutput.sourceSegmentID] == [
+        let thirdOutput = try #require(
+            await nextResilientOutputBeforeFault(from: &iterator)
+        )
+        #expect([
+            firstOutput.sourceSegmentID,
+            secondOutput.sourceSegmentID,
+            thirdOutput.sourceSegmentID,
+        ] == [
             22_001,
             22_002,
+            22_003,
         ])
-        #expect([firstOutput.sourceMediaRange, secondOutput.sourceMediaRange] == [
+        #expect([
+            firstOutput.sourceMediaRange,
+            secondOutput.sourceMediaRange,
+            thirdOutput.sourceMediaRange,
+        ] == [
             22.0..<22.5,
             22.5..<23.0,
+            23.0..<23.1,
         ])
-        #expect([firstOutput.responseSequence, secondOutput.responseSequence] == [1, 2])
+        #expect([
+            firstOutput.responseSequence,
+            secondOutput.responseSequence,
+            thirdOutput.responseSequence,
+        ] == [1, 2, 3])
         #expect(firstConnection.closeCount == 0)
 
         await first.engine.close()
         await second.engine.close()
+    }
+
+    @Test func geminiFactoryCancellationRestoresPredecessorWithoutRegisteringCandidate() async throws {
+        let firstConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let secondConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let thirdConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let transport = CandidateGeminiTransport(
+            connections: [firstConnection, secondConnection, thirdConnection]
+        )
+        let broker = EphemeralTokenBroker(
+            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            http: CandidateTokenHTTPClient()
+        )
+        let factory = GeminiLiveEngineFactory(
+            endpoint: URL(string: "wss://fixture.invalid/live")!,
+            tokens: broker,
+            transport: transport
+        )
+        let configuration = TranslationConfiguration.japaneseToSimplifiedChinese(
+            generationID: 23
+        )
+        let sessionID = UUID()
+
+        let first = try await factory.makeCandidate(.init(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: nil
+        ))
+        var firstIterator = first.engine.events().makeAsyncIterator()
+        _ = await first.prepareForPromotion(afterResponseSequence: 0)
+        await first.commitPromotion()
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 22.8..<22.9,
+            segmentID: 23_000,
+            generationID: 23
+        ))
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 22.9..<23.0,
+            segmentID: 23_001,
+            generationID: 23
+        ))
+
+        let second = try await factory.makeCandidate(.init(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: "cancelled-resume"
+        ))
+        _ = await second.prepareForPromotion(afterResponseSequence: 0)
+        await second.cancelPromotion()
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 23.0..<23.1,
+            segmentID: 23_002,
+            generationID: 23
+        ))
+        firstConnection.deliver(candidateOutputMessage())
+        #expect(try await nextResilientOutput(from: &firstIterator).sourceSegmentID == 23_000)
+
+        let third = try await factory.makeCandidate(.init(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: "resume-after-cancel"
+        ))
+        var thirdIterator = third.engine.events().makeAsyncIterator()
+        _ = await third.prepareForPromotion(afterResponseSequence: 0)
+        await third.commitPromotion()
+        thirdConnection.deliver(candidateOutputMessage())
+        thirdConnection.deliver(candidateOutputMessage())
+        let firstRestoredOutput = try await nextResilientOutput(from: &thirdIterator)
+        let secondRestoredOutput = try await nextResilientOutput(from: &thirdIterator)
+        #expect([
+            firstRestoredOutput.sourceSegmentID,
+            secondRestoredOutput.sourceSegmentID,
+        ] == [23_001, 23_002])
+        #expect([
+            firstRestoredOutput.sourceMediaRange,
+            secondRestoredOutput.sourceMediaRange,
+        ] == [22.9..<23.0, 23.0..<23.1])
+
+        await first.engine.close()
+        await second.engine.close()
+        await third.engine.close()
     }
 
     @Test func geminiFactoryTransfersQuietDrainWithoutPredecessorCompletion() async throws {
@@ -2784,4 +2894,20 @@ private func nextResilientOutput(
         if case let .output(output) = event { return output }
     }
     throw ScriptedFailure.setup
+}
+
+private func nextResilientOutputBeforeFault(
+    from iterator: inout AsyncThrowingStream<TranslationEvent, Error>.Iterator
+) async throws -> TranslationOutput? {
+    while let event = try await iterator.next() {
+        switch event {
+        case let .output(output):
+            return output
+        case .fault:
+            return nil
+        default:
+            continue
+        }
+    }
+    return nil
 }

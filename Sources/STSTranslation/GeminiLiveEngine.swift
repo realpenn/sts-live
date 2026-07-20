@@ -919,6 +919,10 @@ private actor GeminiCandidatePromotion {
         checkpoint = restoresCheckpoint
             ? await predecessor?.freezeForHandoff()
             : nil
+        await candidate.prepareForPromotion(
+            afterResponseSequence: replayFloor,
+            restoring: restoresCheckpoint ? checkpoint : nil
+        )
         return TranslationHandoffWatermark(
             responseSequence: max(checkpoint?.responseSequence ?? sequence, sequence),
             emittedEventCount: checkpoint?.emittedEventCount ?? 0
@@ -928,10 +932,6 @@ private actor GeminiCandidatePromotion {
     func commit() async {
         guard !completed else { return }
         completed = true
-        await candidate.prepareForPromotion(
-            afterResponseSequence: replayFloor,
-            restoring: restoresCheckpoint ? checkpoint : nil
-        )
         await factory?.recordPromotion(candidate, sessionID: sessionID)
         checkpoint = nil
     }
