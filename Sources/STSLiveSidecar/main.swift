@@ -6,9 +6,16 @@ import STSService
 
 @main
 enum STSLiveSidecarMain {
+    typealias ConfigureAPIKey = @MainActor @Sendable (any CredentialStore) throws -> Bool
+
+    static let configurationCancelledExitStatus: Int32 = 2
+
     static func main() async {
         do {
-            try await run(arguments: Array(CommandLine.arguments.dropFirst()))
+            let status = try await run(arguments: Array(CommandLine.arguments.dropFirst()))
+            if status != EXIT_SUCCESS {
+                Foundation.exit(status)
+            }
         } catch {
             let message = Redactor().redact("sts-live-sidecar: \(error)\n")
             FileHandle.standardError.write(Data(message.utf8))
@@ -16,14 +23,19 @@ enum STSLiveSidecarMain {
         }
     }
 
-    private static func run(arguments: [String]) async throws {
+    static func run(
+        arguments: [String],
+        configureAPIKey: ConfigureAPIKey = { credentials in
+            try SecureKeyPrompt(credentials: credentials).promptAndSave()
+        }
+    ) async throws -> Int32 {
         if arguments == ["--version"] {
             print(
                 "sts-live-sidecar 0.1.0 "
                     + "protocol=\(STSProtocolVersion.current) "
                     + "core=\(STSCoreVersion.current)"
             )
-            return
+            return EXIT_SUCCESS
         }
 
         if arguments.count == 3,
@@ -33,10 +45,10 @@ enum STSLiveSidecarMain {
             let store = DotEnvCredentialStore(
                 fileURL: dataRootURL.appendingPathComponent(DotEnvCredentialStore.fileName)
             )
-            try await MainActor.run {
-                _ = try SecureKeyPrompt(credentials: store).promptAndSave()
+            let saved = try await MainActor.run {
+                try configureAPIKey(store)
             }
-            return
+            return saved ? EXIT_SUCCESS : configurationCancelledExitStatus
         }
 
         guard
@@ -144,6 +156,7 @@ enum STSLiveSidecarMain {
             lock.release()
             throw error
         }
+        return EXIT_SUCCESS
     }
 
     private static func makeSessionToken() -> String {

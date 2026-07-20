@@ -61,6 +61,21 @@ describe("SidecarManager", () => {
     );
   });
 
+  it("reports false when the dotenv configuration window is cancelled", async () => {
+    const utils = utilities({
+      exec: vi.fn(async () => ({ status: 2, stdout: "", stderr: "" })),
+    });
+    const manager = new SidecarManager({
+      utils,
+      files: fileSystem(),
+      health: { check: vi.fn() },
+      wait: vi.fn(),
+      log: vi.fn(),
+    });
+
+    await expect(manager.configureAPIKey()).resolves.toBe(false);
+  });
+
   it("reports a stable error when the installed binary is missing", async () => {
     const manager = new SidecarManager({
       utils: utilities({ fileInPath: () => false }),

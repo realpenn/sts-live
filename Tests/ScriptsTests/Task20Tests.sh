@@ -24,6 +24,23 @@ grep -Fxq "GEMINI_API_KEY=$api_key_fixture" "$configure_data_root/.env" || \
 [[ "$(stat -f '%Lp' "$configure_data_root/.env")" == '600' ]] || \
   fail "configure-api-key did not set dotenv permissions to 0600"
 
+multiline_first_fixture='task-3-multiline-first-fixture'
+multiline_second_fixture='task-3-multiline-second-fixture'
+multiline_output="$TMP/configure-multiline.out"
+if printf '%s\n%s\n' "$multiline_first_fixture" "$multiline_second_fixture" | \
+  STS_IINA_DATA_ROOT="$configure_data_root" \
+  "$ROOT/scripts/configure-api-key.sh" >"$multiline_output" 2>&1
+then
+  fail "configure-api-key accepted multiline stdin"
+fi
+grep -Fxq "GEMINI_API_KEY=$api_key_fixture" "$configure_data_root/.env" || \
+  fail "configure-api-key changed dotenv after rejecting multiline stdin"
+if grep -Fq "$multiline_first_fixture" "$multiline_output" \
+  || grep -Fq "$multiline_second_fixture" "$multiline_output"
+then
+  fail "configure-api-key echoed multiline API key input"
+fi
+
 project_root="$TMP/project-copy"
 mkdir -p "$project_root/scripts"
 cp "$ROOT/scripts/configure-api-key.sh" "$project_root/scripts/configure-api-key.sh"

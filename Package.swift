@@ -210,6 +210,14 @@ let package = Package(
             linkerSettings: testLinkerSettings
         ),
         .testTarget(
+            name: "STSLiveSidecarTests",
+            dependencies: [
+                "STSLiveSidecar",
+                .product(name: "Testing", package: "swift-testing"),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
             name: "AcceptanceTests",
             dependencies: [
                 "STSAudio",

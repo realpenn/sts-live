@@ -23,6 +23,14 @@ IFS= read -r -s api_key
 printf '\n' >&2
 [[ -n "$api_key" && "$api_key" != *$'\n'* ]] || \
   die "API key cannot be empty or multiline"
+if [[ ! -t 0 ]]; then
+  trailing_input=''
+  if IFS= read -r -s trailing_input || [[ -n "$trailing_input" ]]; then
+    api_key=''
+    trailing_input=''
+    die "API key cannot be empty or multiline"
+  fi
+fi
 umask 077
 temporary="$(mktemp "$directory/.env.XXXXXX")"
 trap 'rm -f "$temporary"' EXIT
