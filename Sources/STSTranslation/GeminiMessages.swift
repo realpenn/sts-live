@@ -111,6 +111,15 @@ struct GeminiServerContent: Decodable {
 
 struct GeminiModelTurn: Decodable {
     let parts: [GeminiPart]
+
+    private enum CodingKeys: String, CodingKey {
+        case parts
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        parts = try container.decodeIfPresent([GeminiPart].self, forKey: .parts) ?? []
+    }
 }
 
 struct GeminiPart: Decodable {
@@ -119,11 +128,31 @@ struct GeminiPart: Decodable {
 
 struct GeminiTranscription: Decodable {
     let text: String
+
+    private enum CodingKeys: String, CodingKey {
+        case text
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+    }
 }
 
 struct GeminiSessionResumptionUpdate: Decodable {
     let newHandle: String
     let resumable: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case newHandle
+        case resumable
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        newHandle = try container.decodeIfPresent(String.self, forKey: .newHandle) ?? ""
+        resumable = try container.decodeIfPresent(Bool.self, forKey: .resumable) ?? false
+    }
 }
 
 struct GeminiGoAway: Decodable {
@@ -133,4 +162,15 @@ struct GeminiGoAway: Decodable {
 struct GeminiServerError: Decodable {
     let code: Int
     let message: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case code
+        case message
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        code = try container.decodeIfPresent(Int.self, forKey: .code) ?? 0
+        message = try container.decodeIfPresent(String.self, forKey: .message)
+    }
 }

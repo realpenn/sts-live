@@ -1337,7 +1337,12 @@ struct ResilientSessionTests {
                 .candidate(replacement),
             ]
         )
-        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: ResilientTranslationSession.proactiveRotationInterval,
+            candidateSetupTimeout: .seconds(4)
+        )
         let recorder = ResilientEventRecorder()
         let collector = record(session.events(), into: recorder)
         try await session.open(.japaneseToSimplifiedChinese(generationID: 29))
@@ -1372,6 +1377,31 @@ struct ResilientSessionTests {
         collector.cancel()
     }
 
+    @Test func initialCandidateAllowsSlowTokenAndWebSocketSetupLatency() async throws {
+        let clock = TestSessionClock()
+        let candidate = ScriptedTranslationEngine()
+        let setupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(candidate, setup: setupGate)]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let opening = Task {
+            try await session.open(.japaneseToSimplifiedChinese(generationID: 42))
+        }
+
+        try await factory.waitForRequestCount(1)
+        try await clock.waitForSleep(
+            until: ResilientTranslationSession.candidateSetupTimeout
+        )
+        await clock.advance(to: .seconds(20))
+        await setupGate.open()
+
+        try await opening.value
+        #expect(await candidate.closeCount == 0)
+        await session.close()
+    }
+
     @Test func goAwayHealthySetupOverlapDoesNotStartOutageBudgetOrProtectivePause() async throws {
         let clock = TestSessionClock()
         let old = ScriptedTranslationEngine()
@@ -1381,7 +1411,12 @@ struct ResilientSessionTests {
             clock: clock,
             plans: [.candidate(old), .candidate(candidate, setup: setupGate)]
         )
-        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: ResilientTranslationSession.proactiveRotationInterval,
+            candidateSetupTimeout: .seconds(4)
+        )
         let recorder = ResilientEventRecorder()
         let collector = record(session.events(), into: recorder)
         try await session.open(.japaneseToSimplifiedChinese(generationID: 37))
@@ -1475,7 +1510,12 @@ struct ResilientSessionTests {
             ),
             transport: transport
         )
-        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: ResilientTranslationSession.proactiveRotationInterval,
+            candidateSetupTimeout: .seconds(4)
+        )
         let recorder = ResilientEventRecorder()
         let collector = record(session.events(), into: recorder)
         try await session.open(.japaneseToSimplifiedChinese(generationID: 36))
@@ -1699,6 +1739,87 @@ struct ResilientSessionTests {
 
         await first.engine.close()
         await second.engine.close()
+    }
+
+    @Test func geminiFactoryTransfersQuietDrainWithoutPredecessorCompletion() async throws {
+        let firstConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let secondConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let transport = CandidateGeminiTransport(
+            connections: [firstConnection, secondConnection]
+        )
+        let broker = EphemeralTokenBroker(
+            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            http: CandidateTokenHTTPClient()
+        )
+        let factory = GeminiLiveEngineFactory(
+            endpoint: URL(string: "wss://fixture.invalid/live")!,
+            tokens: broker,
+            transport: transport,
+            endStreamQuietPeriod: .milliseconds(200)
+        )
+        let configuration = TranslationConfiguration.japaneseToSimplifiedChinese(
+            generationID: 23
+        )
+        let sessionID = UUID()
+
+        let first = try await factory.makeCandidate(TranslationEngineCandidateRequest(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: nil
+        ))
+        let firstRecorder = ResilientEventRecorder()
+        let firstCollector = record(first.engine.events(), into: firstRecorder)
+        _ = await first.prepareForPromotion(afterResponseSequence: 0)
+        await first.commitPromotion()
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 23.0..<23.5,
+            segmentID: 23_001,
+            generationID: 23
+        ))
+        firstConnection.deliver(candidatePartialOutputMessage())
+        try await firstRecorder.waitForOutputCount(1)
+        try await first.engine.endStream()
+
+        let second = try await factory.makeCandidate(TranslationEngineCandidateRequest(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: "resume-after-partial-output"
+        ))
+        let secondRecorder = ResilientEventRecorder()
+        let secondCollector = record(second.engine.events(), into: secondRecorder)
+        _ = await second.prepareForPromotion(afterResponseSequence: 0)
+
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!(await firstRecorder.events).contains(where: {
+            if case .responseCompleted = $0 { true } else { false }
+        }))
+
+        await second.commitPromotion()
+        _ = await secondRecorder.waitForEvent {
+            $0 == .responseCompleted(
+                generationID: 23,
+                responseSequence: 1,
+                reason: .normal
+            )
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let firstCompletions = await firstRecorder.events.filter {
+            if case .responseCompleted = $0 { true } else { false }
+        }
+        let secondCompletions = await secondRecorder.events.filter {
+            if case .responseCompleted = $0 { true } else { false }
+        }
+        #expect(firstCompletions.isEmpty)
+        #expect(secondCompletions.count == 1)
+
+        await first.engine.close()
+        await second.engine.close()
+        firstCollector.cancel()
+        secondCollector.cancel()
     }
 
     @Test func geminiFactoryScopesHandoffCheckpointByResilientSession() async throws {
@@ -2647,6 +2768,12 @@ private func candidateGoAwayMessage() -> Data {
 private func candidateOutputMessage() -> Data {
     Data(
         #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAABAA=="}}]},"turnComplete":true}}"#.utf8
+    )
+}
+
+private func candidatePartialOutputMessage() -> Data {
+    Data(
+        #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAABAA=="}}]}}}"#.utf8
     )
 }
 

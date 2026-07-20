@@ -149,9 +149,10 @@ public enum TranslationEvent: Equatable, Sendable {
     case session(generationID: UInt64, TranslationSessionEvent)
     case output(TranslationOutput)
     /// A vendor-neutral strict final barrier for one response. Every output for the
-    /// response is emitted first; `normal` maps to `turnComplete`, `interrupted`
-    /// maps to an explicit interruption, and Gemini `generationComplete` is not
-    /// this barrier.
+    /// response is emitted first; `normal` maps to `turnComplete` or a bounded
+    /// client-side end-of-stream quiet period, while `interrupted` maps to an
+    /// explicit interruption. `generationComplete` alone is not this barrier
+    /// because transcription updates may arrive later.
     case responseCompleted(
         generationID: UInt64,
         responseSequence: UInt64,

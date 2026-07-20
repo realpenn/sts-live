@@ -12,6 +12,7 @@ protocol GeminiLiveConnection: AnyObject, Sendable {
 }
 
 public actor GeminiLiveEngine: TranslationEngine {
+    fileprivate static let productionEndStreamQuietPeriod: Duration = .milliseconds(750)
     public static let model = "models/gemini-3.5-live-translate-preview"
     public static let inputMIMEType = "audio/pcm;rate=16000"
     public static let outputMIMEType = "audio/pcm;rate=24000"
@@ -26,6 +27,7 @@ public actor GeminiLiveEngine: TranslationEngine {
     private let endpoint: URL
     private let tokens: EphemeralTokenBroker
     private let transport: any GeminiLiveTransport
+    private let endStreamQuietPeriod: Duration
 
     private var configuration: TranslationConfiguration?
     private var connection: (any GeminiLiveConnection)?
@@ -33,6 +35,11 @@ public actor GeminiLiveEngine: TranslationEngine {
     private var connectionEpoch: UInt64 = 0
     private var pendingBindings: [SourceBinding] = []
     private var activeTurn: ActiveTurn?
+    private var endStreamDrainRequest: EndStreamDrainRequest?
+    private var endStreamDrainTask: Task<Void, Never>?
+    private var endStreamSendInFlight = false
+    private var endStreamSendWaiters: [CheckedContinuation<Void, Never>] = []
+    private var nextEndStreamRequestID: UInt64 = 0
     private var completedSegmentIDs: Set<UInt64> = []
     private var segmentChunkCounts: [UInt64: Int] = [:]
     private var responseSequence: UInt64 = 0
@@ -48,6 +55,7 @@ public actor GeminiLiveEngine: TranslationEngine {
         self.endpoint = endpoint
         self.tokens = tokens
         transport = URLSessionGeminiLiveTransport()
+        endStreamQuietPeriod = Self.productionEndStreamQuietPeriod
         let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
         eventStream = pair.stream
         continuation = pair.continuation
@@ -56,11 +64,13 @@ public actor GeminiLiveEngine: TranslationEngine {
     init(
         endpoint: URL,
         tokens: EphemeralTokenBroker,
-        transport: any GeminiLiveTransport
+        transport: any GeminiLiveTransport,
+        endStreamQuietPeriod: Duration = GeminiLiveEngine.productionEndStreamQuietPeriod
     ) {
         self.endpoint = endpoint
         self.tokens = tokens
         self.transport = transport
+        self.endStreamQuietPeriod = endStreamQuietPeriod
         let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
         eventStream = pair.stream
         continuation = pair.continuation
@@ -68,6 +78,7 @@ public actor GeminiLiveEngine: TranslationEngine {
 
     deinit {
         receiveTask?.cancel()
+        endStreamDrainTask?.cancel()
         connection?.close()
         eventStreamTerminated = true
         continuation.finish()
@@ -114,6 +125,18 @@ public actor GeminiLiveEngine: TranslationEngine {
         if let checkpoint {
             pendingBindings = checkpoint.pendingBindings
             activeTurn = checkpoint.activeTurn
+            endStreamDrainRequest = checkpoint.endStreamDrainRequest.map {
+                EndStreamDrainRequest(
+                    id: $0.id,
+                    segmentID: $0.segmentID,
+                    epoch: connectionEpoch,
+                    sent: $0.sent
+                )
+            }
+            nextEndStreamRequestID = max(
+                nextEndStreamRequestID,
+                checkpoint.nextEndStreamRequestID
+            )
             completedSegmentIDs = checkpoint.completedSegmentIDs
             segmentChunkCounts = checkpoint.segmentChunkCounts
             responseSequence = max(checkpoint.responseSequence, sequence)
@@ -122,13 +145,21 @@ public actor GeminiLiveEngine: TranslationEngine {
             responseSequence = max(responseSequence, sequence)
         }
         startReceivingAfterCandidateSetup()
+        scheduleEndStreamDrainIfNeeded()
     }
 
-    fileprivate func freezeForHandoff() -> GeminiSessionCheckpoint {
+    fileprivate func freezeForHandoff() async -> GeminiSessionCheckpoint {
+        while endStreamSendInFlight {
+            await withCheckedContinuation { endStreamSendWaiters.append($0) }
+        }
         handoffFrozen = true
+        endStreamDrainTask?.cancel()
+        endStreamDrainTask = nil
         return GeminiSessionCheckpoint(
             pendingBindings: pendingBindings,
             activeTurn: activeTurn,
+            endStreamDrainRequest: endStreamDrainRequest,
+            nextEndStreamRequestID: nextEndStreamRequestID,
             completedSegmentIDs: completedSegmentIDs,
             segmentChunkCounts: segmentChunkCounts,
             responseSequence: responseSequence,
@@ -139,6 +170,7 @@ public actor GeminiLiveEngine: TranslationEngine {
     fileprivate func resumeAfterCancelledHandoff() {
         handoffFrozen = false
         resumeHandoffWaiters()
+        scheduleEndStreamDrainIfNeeded()
     }
 
     func currentActivitySnapshot() -> TranslationEngineCandidateActivitySnapshot {
@@ -196,7 +228,40 @@ public actor GeminiLiveEngine: TranslationEngine {
 
     public func endStream() async throws {
         guard let connection else { throw TranslationEngineError.notOpen }
-        try await connection.send(try GeminiMessageCodec.endStream())
+        guard !endStreamSendInFlight, endStreamDrainRequest == nil else {
+            throw TranslationEngineError.segmentContractViolation
+        }
+        let epoch = connectionEpoch
+        nextEndStreamRequestID &+= 1
+        let requestID = nextEndStreamRequestID
+        if let segmentID = activeTurn?.binding.segmentID
+            ?? pendingBindings.first?.segmentID {
+            endStreamDrainRequest = EndStreamDrainRequest(
+                id: requestID,
+                segmentID: segmentID,
+                epoch: epoch,
+                sent: false
+            )
+        }
+        endStreamSendInFlight = true
+        do {
+            try await connection.send(try GeminiMessageCodec.endStream())
+            guard isCurrent(connection, epoch: epoch) else {
+                throw TranslationEngineError.setupRejected
+            }
+            if var request = endStreamDrainRequest, request.id == requestID {
+                request.sent = true
+                endStreamDrainRequest = request
+                scheduleEndStreamDrainIfNeeded()
+            }
+            finishEndStreamSend()
+        } catch {
+            if endStreamDrainRequest?.id == requestID {
+                clearEndStreamDrainRequest()
+            }
+            finishEndStreamSend()
+            throw error
+        }
     }
 
     public func resume(handle: String) async throws {
@@ -283,6 +348,10 @@ public actor GeminiLiveEngine: TranslationEngine {
         guard isCurrent(candidate, epoch: epoch) else {
             throw TranslationEngineError.setupRejected
         }
+        if !resetSessionState, var request = endStreamDrainRequest {
+            request.epoch = epoch
+            endStreamDrainRequest = request
+        }
         emit(.session(generationID: generationID, .setupComplete))
         if startReceiving {
             startReceiveLoop(
@@ -290,6 +359,7 @@ public actor GeminiLiveEngine: TranslationEngine {
                 epoch: epoch,
                 generationID: generationID
             )
+            scheduleEndStreamDrainIfNeeded()
         }
     }
 
@@ -431,6 +501,9 @@ public actor GeminiLiveEngine: TranslationEngine {
         _ content: GeminiServerContent,
         generationID: UInt64
     ) {
+        let turnComplete = content.turnComplete ?? false
+        let interrupted = content.interrupted ?? false
+
         var pcm = Data()
         for part in content.modelTurn?.parts ?? [] {
             guard let inlineData = part.inlineData else { continue }
@@ -489,9 +562,8 @@ public actor GeminiLiveEngine: TranslationEngine {
         }
         let inputTranscriptionBeforeCompletion = turn.inputTranscription
         let outputTranscriptionBeforeCompletion = turn.outputTranscription
-        let turnComplete = content.turnComplete ?? false
-        let interrupted = content.interrupted ?? false
-        if turnComplete || interrupted {
+        let responseComplete = turnComplete || interrupted
+        if responseComplete {
             turn.inputTranscription = finalized(turn.inputTranscription)
             turn.outputTranscription = finalized(turn.outputTranscription)
         }
@@ -514,14 +586,15 @@ public actor GeminiLiveEngine: TranslationEngine {
                 outputTranscription: turn.outputTranscription
             )))
         }
-        if turnComplete || interrupted {
+        if responseComplete {
             emit(.responseCompleted(
                 generationID: turn.binding.generationID,
                 responseSequence: turn.responseSequence,
                 reason: interrupted ? .interrupted : .normal
             ))
         }
-        finishTurnIfNeeded(&turn, content: content)
+        finishTurnIfNeeded(&turn, responseComplete: responseComplete)
+        scheduleEndStreamDrainIfNeeded()
     }
 
     private func register(_ binding: SourceBinding) throws -> Bool {
@@ -583,14 +656,108 @@ public actor GeminiLiveEngine: TranslationEngine {
         return existing + fragment
     }
 
-    private func finishTurnIfNeeded(_ turn: inout ActiveTurn, content: GeminiServerContent) {
-        if content.turnComplete == true || content.interrupted == true {
+    private func finishTurnIfNeeded(
+        _ turn: inout ActiveTurn,
+        responseComplete: Bool
+    ) {
+        if responseComplete {
             completedSegmentIDs.insert(turn.binding.segmentID)
             segmentChunkCounts.removeValue(forKey: turn.binding.segmentID)
             activeTurn = nil
+            if endStreamDrainRequest?.segmentID == turn.binding.segmentID {
+                clearEndStreamDrainRequest()
+            }
         } else {
             activeTurn = turn
         }
+    }
+
+    private func scheduleEndStreamDrainIfNeeded() {
+        guard
+            !handoffFrozen,
+            let request = endStreamDrainRequest,
+            request.sent,
+            request.epoch == connectionEpoch,
+            activeTurn?.binding.segmentID == request.segmentID
+                || pendingBindings.contains(where: { $0.segmentID == request.segmentID })
+        else { return }
+        let quietPeriod = endStreamQuietPeriod
+        endStreamDrainTask?.cancel()
+        endStreamDrainTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: quietPeriod)
+            } catch {
+                return
+            }
+            await self?.finishEndStreamDrain(
+                requestID: request.id,
+                epoch: request.epoch
+            )
+        }
+    }
+
+    private func finishEndStreamDrain(requestID: UInt64, epoch: UInt64) {
+        guard
+            epoch == connectionEpoch,
+            let request = endStreamDrainRequest,
+            request.id == requestID,
+            request.sent
+        else { return }
+
+        let binding: SourceBinding
+        let completedSequence: UInt64
+        if var turn = activeTurn, turn.binding.segmentID == request.segmentID {
+            let previousInputTranscription = turn.inputTranscription
+            let previousOutputTranscription = turn.outputTranscription
+            turn.inputTranscription = finalized(turn.inputTranscription)
+            turn.outputTranscription = finalized(turn.outputTranscription)
+            if turn.inputTranscription != previousInputTranscription
+                || turn.outputTranscription != previousOutputTranscription {
+                emit(.output(TranslationOutput(
+                    generationID: turn.binding.generationID,
+                    sourceSegmentID: turn.binding.segmentID,
+                    sourceMediaRange: turn.binding.mediaRange,
+                    responseSequence: turn.responseSequence,
+                    pcm: Data(),
+                    inputTranscription: turn.inputTranscription,
+                    outputTranscription: turn.outputTranscription
+                )))
+            }
+            binding = turn.binding
+            completedSequence = turn.responseSequence
+            activeTurn = nil
+        } else if let index = pendingBindings.firstIndex(where: {
+            $0.segmentID == request.segmentID
+        }) {
+            binding = pendingBindings.remove(at: index)
+            responseSequence &+= 1
+            completedSequence = responseSequence
+        } else {
+            clearEndStreamDrainRequest()
+            return
+        }
+        emit(.responseCompleted(
+            generationID: binding.generationID,
+            responseSequence: completedSequence,
+            reason: .normal
+        ))
+        completedSegmentIDs.insert(binding.segmentID)
+        segmentChunkCounts.removeValue(forKey: binding.segmentID)
+        endStreamDrainRequest = nil
+        endStreamDrainTask = nil
+    }
+
+    private func clearEndStreamDrainRequest() {
+        endStreamDrainTask?.cancel()
+        endStreamDrainTask = nil
+        endStreamDrainRequest = nil
+    }
+
+    private func finishEndStreamSend() {
+        endStreamSendInFlight = false
+        let waiters = endStreamSendWaiters
+        endStreamSendWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     private func duration(from value: String?) -> Duration? {
@@ -630,11 +797,14 @@ public actor GeminiLiveEngine: TranslationEngine {
         resumeHandoffWaiters()
         receiveTask?.cancel()
         receiveTask = nil
+        endStreamDrainTask?.cancel()
+        endStreamDrainTask = nil
         connection?.close()
         connection = nil
         if discardSessionState {
             pendingBindings.removeAll(keepingCapacity: true)
             activeTurn = nil
+            endStreamDrainRequest = nil
             completedSegmentIDs.removeAll(keepingCapacity: true)
             segmentChunkCounts.removeAll(keepingCapacity: true)
         }
@@ -645,6 +815,7 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
     private let endpoint: URL
     private let tokens: EphemeralTokenBroker
     private let transport: (any GeminiLiveTransport)?
+    private let endStreamQuietPeriod: Duration
     private var promotedEngines: [UUID: WeakGeminiLiveEngine] = [:]
 
     public init(
@@ -654,16 +825,19 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
         self.endpoint = endpoint
         self.tokens = tokens
         transport = nil
+        endStreamQuietPeriod = GeminiLiveEngine.productionEndStreamQuietPeriod
     }
 
     init(
         endpoint: URL,
         tokens: EphemeralTokenBroker,
-        transport: any GeminiLiveTransport
+        transport: any GeminiLiveTransport,
+        endStreamQuietPeriod: Duration = GeminiLiveEngine.productionEndStreamQuietPeriod
     ) {
         self.endpoint = endpoint
         self.tokens = tokens
         self.transport = transport
+        self.endStreamQuietPeriod = endStreamQuietPeriod
     }
 
     public func makeCandidate(
@@ -675,7 +849,8 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
             engine = GeminiLiveEngine(
                 endpoint: endpoint,
                 tokens: tokens,
-                transport: transport
+                transport: transport,
+                endStreamQuietPeriod: endStreamQuietPeriod
             )
         } else {
             engine = GeminiLiveEngine(endpoint: endpoint, tokens: tokens)
@@ -835,9 +1010,18 @@ private struct ActiveTurn: Sendable {
     var outputTranscription: TranscriptionState
 }
 
+private struct EndStreamDrainRequest: Sendable {
+    let id: UInt64
+    let segmentID: UInt64
+    var epoch: UInt64
+    var sent: Bool
+}
+
 private struct GeminiSessionCheckpoint: Sendable {
     let pendingBindings: [SourceBinding]
     let activeTurn: ActiveTurn?
+    let endStreamDrainRequest: EndStreamDrainRequest?
+    let nextEndStreamRequestID: UInt64
     let completedSegmentIDs: Set<UInt64>
     let segmentChunkCounts: [UInt64: Int]
     let responseSequence: UInt64

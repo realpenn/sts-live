@@ -449,6 +449,7 @@ private actor ProductionDubbingProcessor {
             ))
             cursor += 1_600
         }
+        try await engine.endStream()
 
         var output = Data()
         var responseSequence: UInt64?

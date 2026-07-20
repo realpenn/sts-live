@@ -130,13 +130,14 @@ public actor ResilientTranslationSession: TranslationEngine {
     public static let maximumResumeHandleAge: Duration = .seconds(2 * 60 * 60)
     public static let protectivePauseCoverageSeconds = 3.0
     public static let failureBudget: Duration = .seconds(15)
-    public static let candidateSetupTimeout: Duration = .seconds(4)
+    public static let candidateSetupTimeout: Duration = .seconds(30)
 
     private nonisolated let eventStream: AsyncThrowingStream<TranslationEvent, Error>
     private let continuation: AsyncThrowingStream<TranslationEvent, Error>.Continuation
     private let factory: any TranslationEngineFactory
     private let clock: any ResilientSessionClock
     private let rotationInterval: Duration
+    private let candidateSetupTimeout: Duration
     private let backoff: ReconnectBackoff
     private let sessionID = UUID()
 
@@ -182,6 +183,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         self.factory = factory
         self.clock = clock
         rotationInterval = Self.proactiveRotationInterval
+        candidateSetupTimeout = Self.candidateSetupTimeout
         backoff = ReconnectBackoff()
         let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
         eventStream = pair.stream
@@ -191,11 +193,13 @@ public actor ResilientTranslationSession: TranslationEngine {
     init(
         factory: any TranslationEngineFactory,
         clock: any ResilientSessionClock,
-        rotationInterval: Duration
+        rotationInterval: Duration,
+        candidateSetupTimeout: Duration = ResilientTranslationSession.candidateSetupTimeout
     ) {
         self.factory = factory
         self.clock = clock
         self.rotationInterval = rotationInterval
+        self.candidateSetupTimeout = candidateSetupTimeout
         backoff = ReconnectBackoff()
         let pair = AsyncThrowingStream.makeStream(of: TranslationEvent.self)
         eventStream = pair.stream
@@ -1192,7 +1196,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     private func makeCandidate(
         _ request: TranslationEngineCandidateRequest
     ) async throws -> TranslationEngineCandidate {
-        let deadline = await clock.now + Self.candidateSetupTimeout
+        let deadline = await clock.now + candidateSetupTimeout
         return try await withThrowingTaskGroup(
             of: CandidateSetupResult.self,
             returning: TranslationEngineCandidate.self
