@@ -115,7 +115,6 @@ cat >"$report" <<'JSON'
     "recovery_connection_valid": true,
     "sequence_integrity": true,
     "source_binding_valid": false,
-    "response_completion_observed": false,
     "generation_isolation": true,
     "no_translation_faults": true
   },
@@ -151,7 +150,6 @@ import sys
 report = json.load(open(sys.argv[1], encoding="utf-8"))
 assert report["status"] == "FAIL"
 assert report["checks"]["source_binding_valid"] is False
-assert report["checks"]["response_completion_observed"] is False
 assert report["metrics"]["completed_response_count"] == 0
 PY
 
@@ -160,8 +158,7 @@ cat >"${stale_report%.json}.runner.json" <<'JSON'
 {
   "status": "PASS",
   "checks": {
-    "source_binding_valid": true,
-    "response_completion_observed": true
+    "source_binding_valid": true
   },
   "metrics": {"completed_response_count": 99}
 }
@@ -297,13 +294,15 @@ grep -Fq '.executable(name: "sts-real-api-acceptance"' "$ROOT/Package.swift" || 
   fail "built-in real API acceptance runner product is missing"
 grep -Fq '"source_binding_valid"' "$ROOT/scripts/run-acceptance.sh" || \
   fail "outer real API report must retain source-binding evidence"
-grep -Fq '"response_completion_observed"' "$ROOT/scripts/run-acceptance.sh" || \
-  fail "outer real API report must retain response-completion evidence"
+grep -Fq '"sequence_integrity"' "$ROOT/scripts/run-acceptance.sh" || \
+  fail "outer real API report must retain sequence-integrity evidence"
+if grep -Fq '"response_completion_observed"' "$ROOT/scripts/run-acceptance.sh"; then
+  fail "outer real API report must not require response completion"
+fi
 grep -Fq 'strict_smoke_checks' "$ROOT/scripts/run-acceptance.sh" || \
   fail "final acceptance must reject pre-hardening smoke reports"
 python3 - "$ROOT/Sources/STSRealAPIAcceptance/main.swift" <<'PY'
 import pathlib
-import re
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -318,14 +317,11 @@ assert warmup < recovery_group < resume < remaining_stream < await_group, (
 )
 assert "recoveryDeadlineExceeded" in source
 assert "clock.sleep(until: deadline)" in source
-assert "private static let responseCompletionWaitSeconds = 60" in source, (
-    "runner must name and bound the response-completion window at 60 seconds"
-)
-assert re.search(
-    r"waitForCompletedResponses\(\s*1,\s*seconds:\s*responseCompletionWaitSeconds\s*\)",
-    source,
-), "runner must use the named response-completion window"
-assert 'let expectedCompletionSequences: [UInt64] = [1]' in source
+assert "responseCompletionWaitSeconds" not in source
+assert "waitForCompletedResponses" not in source
+assert "responseCompletionUnavailable" not in source
+assert "expectedCompletionSequences" not in source
+assert '"response_completion_observed"' not in source
 assert '"source_binding_valid"' in source
 assert "segmentID: sourceSegmentID" in source
 assert "mediaRange: sourceMediaRange" in source

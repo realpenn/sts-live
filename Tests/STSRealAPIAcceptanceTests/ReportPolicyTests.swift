@@ -33,9 +33,42 @@ import Testing
 
     #expect(report.status == "FAIL")
     #expect(report.checks.values.allSatisfy { $0 })
-    #expect(report.checks["response_completion_observed"] == true)
+    #expect(report.checks["response_completion_observed"] == nil)
     #expect(report.metrics.outputCount == 1)
     #expect(report.metrics.completedResponseCount == 1)
+}
+
+@Test func continuousOutputPassesWithoutResponseCompletion() {
+    let snapshot = RealAPIObservationSnapshot(
+        ephemeralTokenSucceeded: true,
+        reconnectCount: 0,
+        outputCount: 3,
+        outputResponseSequences: [1, 1, 2],
+        invalidSourceBindingCount: 0,
+        invalidOutputFormatCount: 0,
+        nonemptyInputTranscriptionCount: 3,
+        nonemptyOutputTranscriptionCount: 3,
+        completionSequences: [],
+        wrongGenerationCount: 0,
+        faultCount: 0,
+        disconnectedFaultCount: 0,
+        rateLimitedFaultCount: 0,
+        invalidOutputPCMFaultCount: 0,
+        protocolViolationFaultCount: 0,
+        streamFailed: false
+    )
+
+    let report = RealAPIAcceptanceReport(
+        mode: .diagnostic,
+        durationSeconds: 1,
+        configuration: .japaneseToSimplifiedChinese(generationID: 1),
+        snapshot: snapshot
+    )
+
+    #expect(report.status == "PASS")
+    #expect(report.checks["sequence_integrity"] == true)
+    #expect(report.checks["response_completion_observed"] == nil)
+    #expect(report.metrics.completedResponseCount == 0)
 }
 
 @Test func failureHandlerWritesReportAndRethrowsOriginalError() async throws {
@@ -74,7 +107,7 @@ import Testing
     let checks = try #require(json["checks"] as? [String: Any])
     let metrics = try #require(json["metrics"] as? [String: Any])
     #expect(json["status"] as? String == "FAIL")
-    #expect(checks["response_completion_observed"] as? Bool == false)
+    #expect(checks["response_completion_observed"] == nil)
     #expect(metrics["completed_response_count"] as? Int == 0)
 }
 

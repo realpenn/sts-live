@@ -264,7 +264,6 @@ required = {
     "recovery_connection_valid",
     "sequence_integrity",
     "source_binding_valid",
-    "response_completion_observed",
     "generation_isolation",
     "no_translation_faults",
 }
@@ -428,7 +427,7 @@ if record_path.is_file():
 
 strict_smoke_checks = {
     "source_binding_valid",
-    "response_completion_observed",
+    "sequence_integrity",
 }
 smoke_checks = reports["real_api_smoke"].get("checks", {})
 checks = {

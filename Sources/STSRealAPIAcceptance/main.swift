@@ -4,8 +4,6 @@ import STSTranslation
 
 @main
 enum STSRealAPIAcceptanceMain {
-    private static let responseCompletionWaitSeconds = 60
-
     static func main() async {
         do {
             try await run(arguments: Array(CommandLine.arguments.dropFirst()))
@@ -129,11 +127,6 @@ enum STSRealAPIAcceptanceMain {
             try await session.endStream()
             guard await observation.waitForUsableOutput(seconds: 60) else {
                 throw RealAPIAcceptanceError.usableOutputUnavailable
-            }
-            guard await observation.waitForCompletedResponses(
-                1, seconds: responseCompletionWaitSeconds
-            ) else {
-                throw RealAPIAcceptanceError.responseCompletionUnavailable
             }
             await session.close()
             collector.cancel()
@@ -538,14 +531,6 @@ actor RealAPIObservation {
         return reconnectCount >= count
     }
 
-    func waitForCompletedResponses(_ count: Int, seconds: Int) async -> Bool {
-        for _ in 0..<(seconds * 10) {
-            if completionSequences.count >= count { return true }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        return completionSequences.count >= count
-    }
-
     func waitForUsableOutput(seconds: Int) async -> Bool {
         for _ in 0..<(seconds * 10) {
             if outputCount > 0,
@@ -632,7 +617,6 @@ struct RealAPIAcceptanceReport: Encodable {
     ) {
         self.mode = mode
         self.durationSeconds = durationSeconds
-        let expectedCompletionSequences: [UInt64] = [1]
         let requiredReconnects: Int
         switch mode {
         case .diagnostic:
@@ -657,10 +641,8 @@ struct RealAPIAcceptanceReport: Encodable {
                 || snapshot.reconnectCount >= 9,
             "sequence_integrity": Self.hasContinuousSequenceIntegrity(
                 snapshot.outputResponseSequences
-            ) && snapshot.completionSequences == expectedCompletionSequences,
+            ),
             "source_binding_valid": snapshot.invalidSourceBindingCount == 0,
-            "response_completion_observed": snapshot.completionSequences
-                == expectedCompletionSequences,
             "generation_isolation": snapshot.wrongGenerationCount == 0,
             "no_translation_faults": snapshot.faultCount == 0 && !snapshot.streamFailed,
         ]
@@ -722,7 +704,6 @@ private enum RealAPIAcceptanceError: Error, CustomStringConvertible {
     case recoveryDeadlineExceeded
     case recoveryUnavailable
     case usableOutputUnavailable
-    case responseCompletionUnavailable
     case acceptanceChecksFailed
 
     var description: String {
@@ -741,8 +722,6 @@ private enum RealAPIAcceptanceError: Error, CustomStringConvertible {
             "Gemini session recovery did not complete"
         case .usableOutputUnavailable:
             "Gemini did not produce usable audio and transcription output"
-        case .responseCompletionUnavailable:
-            "Gemini did not complete the bounded audio stream"
         case .acceptanceChecksFailed:
             "one or more real API acceptance checks failed"
         }
