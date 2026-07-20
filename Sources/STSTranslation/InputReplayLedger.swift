@@ -60,14 +60,24 @@ struct InputReplayLedger: Sendable {
         return Reservation(sequence: nextSequence)
     }
 
-    mutating func finish(_ reservation: Reservation, succeeded: Bool) {
-        guard var entry = entries[reservation.sequence], case .pending = entry.state else { return }
+    @discardableResult
+    mutating func finish(_ reservation: Reservation, succeeded: Bool) -> Bool {
+        guard var entry = entries[reservation.sequence], case .pending = entry.state else {
+            return false
+        }
 
+        let retainedCommandCount = entries.count
         entry.state = succeeded ? .succeeded : .failed
         entries[reservation.sequence] = entry
         while let entry = entries[checkpoint &+ 1], entry.state != .pending {
             checkpoint &+= 1
         }
+        for key in entries.keys.filter({ $0 <= checkpoint }) {
+            guard let entry = entries[key], case .failed = entry.state else { continue }
+            retainedBytes -= entry.command.byteCount
+            entries.removeValue(forKey: key)
+        }
+        return entries.count < retainedCommandCount
     }
 
     func successfulCommands(after sequence: UInt64) -> [SequencedCommand] {
@@ -78,12 +88,15 @@ struct InputReplayLedger: Sendable {
         .sorted { $0.sequence < $1.sequence }
     }
 
-    mutating func prune(through sequence: UInt64) {
+    @discardableResult
+    mutating func prune(through sequence: UInt64) -> Bool {
+        let retainedCommandCount = entries.count
         for key in entries.keys.filter({ $0 <= sequence }) {
             guard let entry = entries[key], entry.state != .pending else { continue }
             retainedBytes -= entry.command.byteCount
             entries.removeValue(forKey: key)
         }
+        return entries.count < retainedCommandCount
     }
 
     mutating func removeAll() {
