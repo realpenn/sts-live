@@ -2294,7 +2294,7 @@ struct ResilientSessionTests {
         let factory = GeminiLiveEngineFactory(
             endpoint: URL(string: "wss://fixture.invalid/live")!,
             tokens: EphemeralTokenBroker(
-                keychain: KeychainStore(backend: CandidateKeychainBackend()),
+                credentials: CandidateCredentialStore(),
                 http: CandidateTokenHTTPClient()
             ),
             transport: transport
@@ -2465,7 +2465,7 @@ struct ResilientSessionTests {
         )
         let tokenHTTP = CandidateTokenHTTPClient()
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            credentials: CandidateCredentialStore(),
             http: tokenHTTP
         )
         let factory = GeminiLiveEngineFactory(
@@ -2567,7 +2567,7 @@ struct ResilientSessionTests {
             connections: [firstConnection, secondConnection, thirdConnection]
         )
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            credentials: CandidateCredentialStore(),
             http: CandidateTokenHTTPClient()
         )
         let factory = GeminiLiveEngineFactory(
@@ -2651,7 +2651,7 @@ struct ResilientSessionTests {
             connections: [firstConnection, secondConnection]
         )
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            credentials: CandidateCredentialStore(),
             http: CandidateTokenHTTPClient()
         )
         let factory = GeminiLiveEngineFactory(
@@ -2735,7 +2735,7 @@ struct ResilientSessionTests {
             connections: [aFirstConnection, bFirstConnection, aSecondConnection]
         )
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            credentials: CandidateCredentialStore(),
             http: CandidateTokenHTTPClient()
         )
         let factory = GeminiLiveEngineFactory(
@@ -3549,13 +3549,11 @@ private func record(
     }
 }
 
-private struct CandidateKeychainBackend: KeychainBackend {
-    func read(service: String, account: String) throws -> Data? {
-        Data("fixture-api-key".utf8)
-    }
+private struct CandidateCredentialStore: CredentialStore {
+    func load() throws -> Secret? { Secret("fixture-api-key") }
 
-    func write(_ data: Data, service: String, account: String) throws {}
-    func delete(service: String, account: String) throws {}
+    func save(_: Secret) throws {}
+    func delete() throws {}
 }
 
 private actor CandidateTokenHTTPClient: EphemeralTokenHTTPClient {

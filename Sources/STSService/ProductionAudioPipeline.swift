@@ -4,12 +4,22 @@ import STSCore
 import STSMedia
 import STSModels
 import STSProtocol
+import STSSecurity
 import STSTranslation
 
 enum LiveDependencyFactory {
     static func make(dataRootURL: URL) throws -> DependencyContainer {
         let models = dataRootURL.appendingPathComponent("models", isDirectory: true)
-        let processor = LazyProductionDubbingProcessor(modelsURL: models)
+        let credentialStore = DotEnvCredentialStore(
+            fileURL: dataRootURL.appendingPathComponent(DotEnvCredentialStore.fileName)
+        )
+        let engineFactory = GeminiLiveEngineFactory(
+            tokens: EphemeralTokenBroker(credentials: credentialStore)
+        )
+        let processor = LazyProductionDubbingProcessor(
+            modelsURL: models,
+            engineFactory: engineFactory
+        )
         let cache = ProductionAudioCacheStore(
             rootURL: dataRootURL.appendingPathComponent("cache", isDirectory: true)
         )
@@ -83,10 +93,12 @@ enum LiveDependencyFactory {
 
 private actor LazyProductionDubbingProcessor {
     private let modelsURL: URL
+    private let engineFactory: GeminiLiveEngineFactory
     private var processor: ProductionDubbingProcessor?
 
-    init(modelsURL: URL) {
+    init(modelsURL: URL, engineFactory: GeminiLiveEngineFactory) {
         self.modelsURL = modelsURL
+        self.engineFactory = engineFactory
     }
 
     func prepare(generationID: UInt64) async throws {
@@ -105,7 +117,8 @@ private actor LazyProductionDubbingProcessor {
                     modelURL: try LiveDependencyFactory.yamnetModelURL(
                         in: modelsURL
                     )
-                )
+                ),
+                engineFactory: engineFactory
             )
             self.processor = created
             processor = created
@@ -158,7 +171,7 @@ private actor ProductionDubbingProcessor {
     private let router = ContentRouter()
     private let resampler = AudioResampler()
     private let stretcher = TimeStretcher()
-    private let engineFactory = GeminiLiveEngineFactory()
+    private let engineFactory: GeminiLiveEngineFactory
     private var mixer: RouteMixer
     private var engine: ResilientTranslationSession?
     private var eventMailbox: TranslationEventMailbox?
@@ -170,11 +183,13 @@ private actor ProductionDubbingProcessor {
     init(
         separator: any SeparatorBackend,
         vad: SileroVAD,
-        classifier: YAMNetClassifier
+        classifier: YAMNetClassifier,
+        engineFactory: GeminiLiveEngineFactory
     ) throws {
         self.separator = separator
         self.vad = vad
         self.classifier = classifier
+        self.engineFactory = engineFactory
         mixer = try RouteMixer()
     }
 

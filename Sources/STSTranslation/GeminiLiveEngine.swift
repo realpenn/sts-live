@@ -50,7 +50,7 @@ public actor GeminiLiveEngine: TranslationEngine {
 
     public init(
         endpoint: URL = GeminiLiveEngine.productionEndpoint,
-        tokens: EphemeralTokenBroker = EphemeralTokenBroker()
+        tokens: EphemeralTokenBroker
     ) {
         self.endpoint = endpoint
         self.tokens = tokens
@@ -820,7 +820,7 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
 
     public init(
         endpoint: URL = GeminiLiveEngine.productionEndpoint,
-        tokens: EphemeralTokenBroker = EphemeralTokenBroker()
+        tokens: EphemeralTokenBroker
     ) {
         self.endpoint = endpoint
         self.tokens = tokens

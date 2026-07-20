@@ -37,7 +37,11 @@ enum STSRealAPIAcceptanceMain {
             sourceSegmentID: sourceSegmentID,
             sourceMediaRange: sourceMediaRange
         )
-        let session = ResilientTranslationSession(factory: GeminiLiveEngineFactory())
+        let credentialStore = DotEnvCredentialStore(fileURL: options.credentialsFile)
+        let tokens = EphemeralTokenBroker(credentials: credentialStore)
+        let session = ResilientTranslationSession(
+            factory: GeminiLiveEngineFactory(tokens: tokens)
+        )
         let collector = Task {
             do {
                 for try await event in session.events() {
@@ -389,6 +393,7 @@ private struct AcceptanceOptions {
     let inputPCM: URL
     let repeatInput: Bool
     let report: URL
+    let credentialsFile: URL
 
     init(arguments: [String]) throws {
         func value(after flag: String) -> String? {
@@ -401,13 +406,15 @@ private struct AcceptanceOptions {
         guard let rawMode = value(after: "--mode"),
               let mode = AcceptanceMode(rawValue: rawMode),
               let input = value(after: "--input-pcm"),
-              let report = value(after: "--report")
+              let report = value(after: "--report"),
+              let credentialsFile = value(after: "--credentials-file")
         else {
             throw RealAPIAcceptanceError.invalidArguments
         }
         self.mode = mode
         inputPCM = URL(fileURLWithPath: input).standardizedFileURL
         self.report = URL(fileURLWithPath: report).standardizedFileURL
+        self.credentialsFile = URL(fileURLWithPath: credentialsFile).standardizedFileURL
         repeatInput = arguments.contains("--repeat-input")
 
         switch mode {
@@ -709,7 +716,7 @@ private enum RealAPIAcceptanceError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .invalidArguments:
-            "usage: sts-real-api-acceptance --mode diagnostic --seconds 1...60 --input-pcm FILE --repeat-input --report FILE; --mode smoke --minutes 3 --input-pcm FILE --repeat-input --report FILE; or --mode long --duration 90m --input-pcm FILE --report FILE"
+            "usage: sts-real-api-acceptance --credentials-file FILE --mode diagnostic --seconds 1...60 --input-pcm FILE --repeat-input --report FILE; --credentials-file FILE --mode smoke --minutes 3 --input-pcm FILE --repeat-input --report FILE; or --credentials-file FILE --mode long --duration 90m --input-pcm FILE --report FILE"
         case .invalidInputPCM:
             "input must be nonempty 16 kHz mono PCM S16LE"
         case .inputShorterThanRequestedDuration:

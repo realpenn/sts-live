@@ -88,7 +88,7 @@ public actor FakeGeminiServer {
         )
         let tokenIssueGate = scenario == .overlappingOpen ? FakeTokenIssueGate() : nil
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: FakeKeychainBackend(value: keyMaterial)),
+            credentials: FakeCredentialStore(value: keyMaterial),
             http: FakeTokenHTTPClient(
                 token: issuedToken,
                 issueGate: tokenIssueGate
@@ -691,13 +691,16 @@ private struct FakeScriptResponse: Decodable, Sendable {
     let turnComplete: Bool?
 }
 
-private struct FakeKeychainBackend: KeychainBackend, CustomStringConvertible, CustomDebugStringConvertible {
+private struct FakeCredentialStore: CredentialStore, CustomStringConvertible, CustomDebugStringConvertible {
     let value: Data
 
-    func read(service: String, account: String) throws -> Data? { value }
-    func write(_ data: Data, service: String, account: String) throws {}
-    func delete(service: String, account: String) throws {}
-    var description: String { "FakeKeychainBackend(value: [REDACTED])" }
+    func load() throws -> Secret? {
+        Secret(String(decoding: value, as: UTF8.self))
+    }
+
+    func save(_: Secret) throws {}
+    func delete() throws {}
+    var description: String { "FakeCredentialStore(value: [REDACTED])" }
     var debugDescription: String { description }
 }
 

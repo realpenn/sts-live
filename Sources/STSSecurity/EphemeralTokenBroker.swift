@@ -114,7 +114,7 @@ public enum EphemeralTokenBrokerError: Error, Equatable, CustomStringConvertible
     public var description: String {
         switch self {
         case .missingAPIKey:
-            "No Gemini API key is stored in Keychain"
+            "No Gemini API key is configured in the dotenv credential file"
         case .invalidResponse:
             "Gemini token service returned an invalid response"
         case let .httpStatus(status):
@@ -131,22 +131,22 @@ public struct EphemeralTokenBroker: Sendable {
     )!
     public static let model = "models/gemini-3.5-live-translate-preview"
 
-    private let apiKeyState: CachedAPIKeyState
+    private let credentials: any CredentialStore
     private let http: any EphemeralTokenHTTPClient
     private let now: @Sendable () -> Date
 
     public init(
-        keychain: KeychainStore = KeychainStore(),
+        credentials: any CredentialStore,
         http: any EphemeralTokenHTTPClient = URLSessionEphemeralTokenHTTPClient(),
         now: @escaping @Sendable () -> Date = Date.init
     ) {
-        apiKeyState = CachedAPIKeyState(keychain: keychain)
+        self.credentials = credentials
         self.http = http
         self.now = now
     }
 
     public func issue() async throws -> EphemeralToken {
-        guard let apiKey = try await apiKeyState.requestCopy() else {
+        guard let apiKey = try credentials.load(), !apiKey.isEmpty else {
             throw EphemeralTokenBrokerError.missingAPIKey
         }
         defer { apiKey.erase() }
@@ -220,52 +220,6 @@ public struct EphemeralTokenBroker: Sendable {
             )
         )
         return try JSONEncoder().encode(request)
-    }
-}
-
-private actor CachedAPIKeyState {
-    private enum State {
-        case unloaded
-        case missing
-        case loaded(Secret)
-        case failed(any Error)
-    }
-
-    private let keychain: KeychainStore
-    private var state = State.unloaded
-
-    init(keychain: KeychainStore) {
-        self.keychain = keychain
-    }
-
-    func requestCopy() throws -> Secret? {
-        switch state {
-        case .unloaded:
-            let loaded: Secret?
-            do {
-                loaded = try keychain.load()
-            } catch {
-                state = .failed(error)
-                throw error
-            }
-            guard let loaded else {
-                state = .missing
-                return nil
-            }
-            guard !loaded.isEmpty else {
-                loaded.erase()
-                state = .missing
-                return nil
-            }
-            state = .loaded(loaded)
-            return loaded.copy()
-        case .missing:
-            return nil
-        case let .loaded(cached):
-            return cached.copy()
-        case let .failed(error):
-            throw error
-        }
     }
 }
 

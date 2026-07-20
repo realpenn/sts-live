@@ -75,7 +75,6 @@ let package = Package(
             name: "STSSecurity",
             linkerSettings: [
                 .linkedFramework("AppKit"),
-                .linkedFramework("Security"),
             ]
         ),
         .target(
