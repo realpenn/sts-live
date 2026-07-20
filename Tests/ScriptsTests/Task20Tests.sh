@@ -322,6 +322,28 @@ assert 'let expectedCompletionSequences: [UInt64] = [1]' in source
 assert '"source_binding_valid"' in source
 assert "segmentID: sourceSegmentID" in source
 assert "mediaRange: sourceMediaRange" in source
+
+run_start = source.index("try await session.open(configuration)")
+failure_catch = source.index("        } catch {", run_start)
+run_end = source.index("\n    private static func writeReport", failure_catch)
+success_path = source[run_start:failure_catch]
+failure_path = source[failure_catch:run_end]
+assert "let report = try await writeReport(" in success_path
+assert "let originalError = error" in failure_path
+assert "try? await writeReport(" in failure_path
+assert failure_path.index("try? await writeReport(") < failure_path.index(
+    "throw originalError"
+)
+
+report_helper = source.index("private static func writeReport(")
+report_helper_end = source.index(
+    "\n    private static func streamRealtimeAudio", report_helper
+)
+helper = source[report_helper:report_helper_end]
+assert helper.index("await observation.snapshot()") < helper.index(
+    "RealAPIAcceptanceReport("
+) < helper.index("report.write(to: reportURL)")
+assert "data.write(to: url, options: .atomic)" in source
 PY
 
 python3 - "$ROOT/Sources/STSService/ProductionAudioPipeline.swift" <<'PY'

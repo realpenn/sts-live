@@ -134,22 +134,47 @@ enum STSRealAPIAcceptanceMain {
             await session.close()
             collector.cancel()
 
-            let snapshot = await observation.snapshot()
-            let report = RealAPIAcceptanceReport(
+            let report = try await writeReport(
                 mode: options.mode,
                 durationSeconds: options.durationSeconds,
                 configuration: configuration,
-                snapshot: snapshot
+                observation: observation,
+                to: options.report
             )
-            try report.write(to: options.report)
             guard report.status == "PASS" else {
                 throw RealAPIAcceptanceError.acceptanceChecksFailed
             }
         } catch {
+            let originalError = error
             await session.close()
             collector.cancel()
-            throw error
+            _ = try? await writeReport(
+                mode: options.mode,
+                durationSeconds: options.durationSeconds,
+                configuration: configuration,
+                observation: observation,
+                to: options.report
+            )
+            throw originalError
         }
+    }
+
+    private static func writeReport(
+        mode: AcceptanceMode,
+        durationSeconds: Int,
+        configuration: TranslationConfiguration,
+        observation: RealAPIObservation,
+        to reportURL: URL
+    ) async throws -> RealAPIAcceptanceReport {
+        let snapshot = await observation.snapshot()
+        let report = RealAPIAcceptanceReport(
+            mode: mode,
+            durationSeconds: durationSeconds,
+            configuration: configuration,
+            snapshot: snapshot
+        )
+        try report.write(to: reportURL)
+        return report
     }
 
     private static func streamRealtimeAudio(
