@@ -12,6 +12,7 @@
 | 0.1 | 2026年7月15日 | 完成方案讨论并形成初稿 |
 | 0.2 | 2026年7月15日 | 根据专家评审补齐时间基准、VAD、内容路由、服务生命周期、短期令牌和量化验收 |
 | 0.3 | 2026年7月17日 | 根据内容路由设计复审补充YAMNet嵌入投影、设计集/资格集隔离和失败分区退役规则，全部原准入门槛保持不变 |
+| 0.4 | 2026年7月20日 | 将长期 API Key 存储修订为固定 `.env`，补充权限、回退、打包、诊断和源码验收边界 |
 
 ---
 
@@ -114,7 +115,7 @@
 ## （二）环境约束
 
 1. 首版可以直接依赖本机现有 FFmpeg 8.1.2。
-2. 本地伴随服务正式方向采用 Swift，负责 Core Audio、Keychain、本机 loopback HTTP、状态机和进程管理；Gemini Live Translation 仍使用云端 WebSocket。
+2. 本地伴随服务正式方向采用 Swift，负责 Core Audio、固定 `.env` 凭据、本机 loopback HTTP、状态机和进程管理；Gemini Live Translation 仍使用云端 WebSocket。
 3. 声源分离优先采用 Core ML/Metal 后端。模型必须通过本规范规定的性能和样片质量门槛后方可进入主链路。
 4. VAD 采用 Silero VAD v6 ONNX，Swift 服务通过 ONNX Runtime 调用；内容分类采用 YAMNet 1 的 Core ML 转换版本及随包固化、校验摘要的本地嵌入投影头。
 5. 如验证阶段确需 Python，只能使用项目受管的隔离运行环境，不得依赖 macOS 自带 Python 3.9.6。
@@ -269,7 +270,7 @@ IINA 插件运行在各播放器实例中。本地伴随服务是单独的 Swift
 | 状态 | IINA 行为 | 本地服务行为 | 退出条件 |
 |---|---|---|---|
 | 关闭 | 正常播放日语原声 | 无活动会话 | 用户启用配音 |
-| 建链 | 暂停 | 检查依赖、Keychain 和 Gemini 会话 | 检查通过 |
+| 建链 | 暂停 | 检查依赖、固定 `.env` 凭据和 Gemini 会话 | 检查通过 |
 | 预缓冲 | 暂停 | 解码、分离、翻译并积累队列 | 共同水位达到8秒 |
 | 同步播放 | 播放、IINA 原声静音 | 输出最终混音并保持领先 | 用户暂停、跳转或水位不足 |
 | 用户暂停 | 暂停 | 冻结输出时钟，保留有效队列 | 用户恢复或跳转 |
@@ -321,7 +322,7 @@ IINA 插件运行在各播放器实例中。本地伴随服务是单独的 Swift
 6. 启用上下文窗口压缩和会话恢复，保存最新可恢复句柄。
 7. 保存的会话恢复句柄按官方两小时有效期管理；主动连接轮换和收到 `GoAway` 时均优先恢复原会话。
 8. `echoTargetLanguage` 显式设为 `false`。输入中偶发的简体中文语音将不被回声输出；首版将其视为无需翻译的目标语言内容，允许静音。
-9. API Key 从 macOS Keychain 读取，只用于通过官方 `v1alpha` AuthTokenService 兑换受约束的 ephemeral token。令牌约束锁定模型、音频响应、`targetLanguageCode=zh-Hans` 和 `echoTargetLanguage=false`，设置为单次使用、30分钟失效。
+9. API Key 从固定 `.env` 文件读取，只用于通过官方 `v1alpha` AuthTokenService 兑换受约束的 ephemeral token。正式 sidecar 只读取 `~/Library/Application Support/com.colliderli.iina/plugins/.data/com.realpenn.sts-live/.env`；源码验收优先读取仓库根目录 `.env`，仅在其不存在时读取正式路径。令牌约束锁定模型、音频响应、`targetLanguageCode=zh-Hans` 和 `echoTargetLanguage=false`，设置为单次使用、30分钟失效。
 10. Live Translation 连接使用 `BidiGenerateContentConstrained`，通过 `Authorization: Token <ephemeral-token>` 请求头认证，不把长期 API Key 或短期令牌放入 WSS URL。
 11. 收到 `GoAway` 或连接接近10分钟时，在现有缓冲耗尽前兑换新令牌并主动建立恢复连接，不等待硬断开。
 
@@ -369,12 +370,16 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服�
 
 ## （三）凭据与日志
 
-1. 长期 API Key 由本地服务写入和读取 macOS Keychain，仅在兑换 ephemeral token 的 HTTPS 请求期间进入进程内存，使用完成后立即释放引用。
-2. 兑换请求通过 `x-goog-api-key` 请求头发送长期 Key；Live WebSocket 只通过 `Authorization: Token <ephemeral-token>` 请求头发送短期令牌。两类凭据均不进入 URL、命令行参数、环境变量或会合文件。
-3. 日志不得包含 API Key、ephemeral token、认证请求头、完整音频数据或完整输入、输出转写。
-4. 自定义诊断包不得收集本地控制请求正文、Gemini 原始 WebSocket 帧、HTTP/WSS 请求头、URLSession/Network.framework 调试转储或进程内存转储。
-5. 默认日志仅记录时间、状态、稳定错误码、缓冲水位、代次和耗时；所有 URL 只保留主机名和稳定接口名，不记录查询参数。
-6. 用户主动开启诊断模式时，可记录截断且脱敏的转写片段；诊断模式默认关闭。
+1. 长期 API Key 由本地服务写入和读取正式路径 `.env`；源码验收可另用仓库根目录 `.env`。包含正式文件的目录权限固定为 `0700`，文件权限固定为 `0600`；符号链接、非当前用户所有者或权限更宽的路径必须拒绝。
+2. 运行时不读取或迁移旧 Keychain 条目，也不从进程环境变量、命令行参数、插件偏好或会合文件回退读取 API Key。正式 sidecar 不遍历当前目录、父目录或其他用户目录。
+3. 兑换请求通过 `x-goog-api-key` 请求头发送长期 Key；Live WebSocket 只通过 `Authorization: Token <ephemeral-token>` 请求头发送短期令牌，长期 Key 不得进入 WebSocket。两类凭据均不进入 URL、命令行参数、进程环境变量或会合文件。
+4. 安装、打包和诊断包流程不得复制或收集 `.env`；仓库安全门禁须确认根目录 `.env` 未被 Git 跟踪，安全扫描不得读取 `.env` 文件内容。
+5. 日志不得包含 API Key、ephemeral token、认证请求头、完整音频数据或完整输入、输出转写。
+6. 自定义诊断包不得收集本地控制请求正文、Gemini 原始 WebSocket 帧、HTTP/WSS 请求头、URLSession/Network.framework 调试转储或进程内存转储。
+7. 默认日志仅记录时间、状态、稳定错误码、缓冲水位、代次和耗时；所有 URL 只保留主机名和稳定接口名，不记录查询参数。
+8. 用户主动开启诊断模式时，可记录截断且脱敏的转写片段；诊断模式默认关闭。
+9. 用户可通过 IINA 安全输入框配置正式路径，或在仓库根目录运行 `scripts/configure-api-key.sh`；源码验收使用 `scripts/configure-api-key.sh --project`。两个脚本入口均须无回显接收 Key 并原子写入。
+10. 删除对应 `.env` 即清除该位置的长期凭据。现行程序不主动删除旧凭据条目，也不因清理缓存而删除 `.env`。
 
 # 十二、缓存设计
 
@@ -433,7 +438,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服�
 
 1. 启用或关闭实时中文配音。
 2. 打开设置。
-3. 设置或更新 Gemini API Key；操作由本地服务的安全输入窗口完成并直接写入 Keychain。
+3. 设置或更新 Gemini API Key；操作由本地服务的安全输入窗口完成并原子写入正式路径 `.env`。
 4. 一键切换“角色化声线”或“稳定单声线”。
 5. 查看当前状态：建链、预缓冲、同步播放、稳定声线、保护暂停、原声降级。
 6. 清除当前视频缓存。
@@ -471,7 +476,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服�
 | 跳转隔离 | 不得出现任何旧代次音频串入新位置 |
 | 故障恢复 | 15秒重试后可靠切回日语；IINA 不崩溃、不失去控制 |
 | 缓存命中 | 已完成片段回看时不重复请求 Gemini |
-| 90分钟长片会话 | 至少完成9次主动连接轮换或等效 `GoAway` 恢复，不丢失、不重复、不串入翻译片段 |
+| 90分钟长片会话 | 可选长测；如执行，至少完成9次主动连接轮换或等效 `GoAway` 恢复，不丢失、不重复、不串入翻译片段 |
 | 日语对白衰减 | 合成分轨样片中位衰减不低于18 dB，至少90%的对白片段衰减不低于12 dB |
 
 ## （二）自动化测试
@@ -480,7 +485,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服�
 2. **协议测试：** 使用假的 Gemini WebSocket 服务生成正常、延迟、乱序、断线、`GoAway`、限流和迟到响应，并验证 ephemeral token 约束、过期和刷新。
 3. **媒体测试：** 使用固定短样片验证音轨语言元数据、非日语阻断、音轨选择、解码起点、暂停恢复、连续跳转和章节跳转。
 4. **混音测试：** 检查输出峰值、爆音、分片边界、交叉淡化、重采样和时间伸缩；对白衰减在加入中文语音前的背景底轨上测量，以已知独立日语对白 stem 为参考。
-5. **长片测试：** 连续播放不少于90分钟，强制每9分钟轮换连接并至少注入一次 `GoAway`；连接切换期间不得出现翻译片段丢失、重复、错序或可感知的中文音频断裂。
+5. **长片测试：** 可选流程；如执行，连续播放不少于90分钟，强制每9分钟轮换连接并至少注入一次 `GoAway`；连接切换期间不得出现翻译片段丢失、重复、错序或可感知的中文音频断裂。
 6. **安全测试：** 扫描配置、缓存、日志、进程参数和自定义诊断包，确认不存在 API Key、ephemeral token、认证请求头、本地控制请求正文或 Gemini 原始 WebSocket 帧。
 
 ## （三）主观样片
@@ -498,7 +503,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服�
 
 ## （四）真实 API 端到端测试
 
-真实 Gemini API 仅用于少量端到端验收，验证模型配置、日语到简体中文方向、音频格式、ephemeral token、会话恢复和实际延迟。90分钟稳定性先使用假服务完整验证，再选择一次真实 API 长片抽验；其余故障注入和边界测试全部使用假服务，避免不可重复结果和不必要费用。
+真实 Gemini API 仅用于少量端到端验收，验证模型配置、日语到简体中文方向、音频格式、ephemeral token、会话恢复和实际延迟。本次真实 API 必达门禁为3分钟冒烟测试。90分钟假服务稳定性结果可作为离线证据；真实 API 长片抽验保留为可选、待执行流程，不作为本次收尾的必达门禁。其余故障注入和边界测试全部使用假服务，避免不可重复结果和不必要费用。
 
 # 十六、风险与边界
 
@@ -519,7 +524,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服�
 首版设计完成后，实施工作应形成以下交付物：
 
 1. IINA 插件包：菜单、设置、播放状态桥、认证 HTTP 客户端、长轮询事件接收和状态提示。
-2. Swift 本地伴随服务：媒体读取、分离接口、内容路由、Gemini 适配器、调度、混音、Keychain、缓存和错误恢复。
+2. Swift 本地伴随服务：媒体读取、分离接口、内容路由、Gemini 适配器、调度、混音、固定 `.env` 凭据、缓存和错误恢复。
 3. 声源分离基准工具及固定样片测试方法。
 4. 假 Gemini WebSocket 服务及自动化故障测试。
 5. 本机安装与配置说明。
@@ -538,7 +543,7 @@ IINA 插件与本地服务通过仅绑定 `127.0.0.1` 的 HTTP/1.1 通信。服�
 7. Silero VAD 官方仓库，包含 v6 ONNX 模型、16 kHz输入和流式语音活动检测说明：<https://github.com/snakers4/silero-vad>
 8. TensorFlow Hub，Sound classification with YAMNet，包含 YAMNet 1 的521类音频事件分类模型说明：<https://www.tensorflow.org/hub/tutorials/yamnet>
 9. IINA Event API，包含通过 `.changed` 后缀订阅 mpv 属性变化的方式：<https://docs.iina.io/interfaces/IINA.API.Event>
-10. IINA Utils API，包含 `resolvePath`、`fileInPath`、`exec` 和 Keychain 接口：<https://docs.iina.io/interfaces/IINA.API.Utils>
+10. IINA Utils API，包含 `resolvePath`、`fileInPath` 和 `exec` 接口：<https://docs.iina.io/interfaces/IINA.API.Utils>
 11. IINA Track API，包含音轨 `id`、`lang` 和标题字段：<https://docs.iina.io/interfaces/IINA.Track.html>
 12. Gemini Live API WebSockets Reference，包含 AuthTokenService 和 `BidiGenerateContentConstrained`：<https://ai.google.dev/api/live>
 13. IINA HTTP API，包含自定义请求头和 GET、POST 等客户端请求：<https://docs.iina.io/interfaces/IINA.API.HTTP.html>

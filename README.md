@@ -25,7 +25,27 @@ scripts/install-local.sh --dry-run
 scripts/install-local.sh --models-dir /absolute/path/to/models
 ```
 
-安装后在 IINA 的“STS Live”菜单中设置 Gemini API Key。Key 直接写入 macOS Keychain，不写入插件偏好、环境变量或命令行。然后打开本地媒体并启用中文配音。
+安装后使用无回显配置脚本设置 Gemini API Key：
+
+```bash
+scripts/configure-api-key.sh
+```
+
+脚本默认将凭据写入正式路径 `~/Library/Application Support/com.colliderli.iina/plugins/.data/com.realpenn.sts-live/.env`；包含该文件的目录权限为 `0700`，文件权限为 `0600`。IINA 菜单中的“设置或更新 Gemini API Key…”使用同一正式路径。程序不会从旧 Keychain 条目、进程环境变量或命令行参数回退读取 API Key。
+
+```bash
+chmod 700 "$HOME/Library/Application Support/com.colliderli.iina/plugins/.data/com.realpenn.sts-live"
+chmod 600 "$HOME/Library/Application Support/com.colliderli.iina/plugins/.data/com.realpenn.sts-live/.env"
+```
+
+从源码验收时，可单独配置仓库根目录 `.env`。验收脚本优先读取仓库 `.env`，仅在其不存在时读取正式路径：
+
+```bash
+scripts/configure-api-key.sh --project
+scripts/run-acceptance.sh --mode real-api-smoke --minutes 3
+```
+
+`.env` 受当前 macOS 账户权限和 FileVault 状态保护；同一账户下具备文件读取权限的进程仍可能读取凭据。删除对应 `.env` 即清除该位置的凭据。详细修复、删除和迁移命令见[安装说明](docs/installation.md)和[故障排查](docs/troubleshooting.md)。配置完成后，打开本地媒体并启用中文配音。
 
 创建可分发插件包和本机数据载荷：
 

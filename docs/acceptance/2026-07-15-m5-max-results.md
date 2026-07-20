@@ -1,6 +1,6 @@
 # STS Live M5 Max 首版验收记录
 
-（2026年7月20日）
+（2026年7月20日；同日按 dotenv 凭据方案修订）
 
 <!-- sts-live-acceptance
 {
@@ -15,15 +15,15 @@
 
 ## 一、验收结论
 
-根据现有自动化和本机资格测试结果，离线验收已通过，分离、路由、时间线、90分钟等效会话、代次隔离、缓存回看、内存和凭据扫描均满足书面门槛。
+根据现有自动化和本机资格测试结果，离线验收已通过，分离、路由、时间线、90分钟等效会话、代次隔离、缓存回看、内存和凭据扫描均满足书面门槛。该90分钟结果来自假服务离线等效会话，是既有运行事实，不代表本次已完成90分钟真实 API 长测。
 
-本机 Keychain 凭据已配置，首轮3分钟真实 API 连通性冒烟已通过，且验证期间未再出现密码输入提示。代码审查后，冒烟门禁新增“完成边界已观察”和“源片段绑定有效”两项检查，修订后的严格门禁尚未再次触发付费运行。当前首版发布门禁仍为“阻断”，剩余原因有三：一是严格3分钟冒烟需复跑；二是90分钟真实 API 长片抽验缺少不少于90分钟的本地媒体，且尚未进行单次费用确认；三是安静对白等六类端到端中文配音样片尚未完成人工听审。Task 9 已确认的“6/6通过”仅对应声源分离器听审，不作为本次端到端配音听审结论。
+2026年7月20日凭据实现已从 Keychain 迁移为固定 `.env`。下文保留的 Keychain 检查和首轮冒烟仅为迁移前历史事实，现已废止，不证明现行运行时凭据路径。代码审查后，冒烟门禁新增“完成边界已观察”和“源片段绑定有效”两项检查；现行 dotenv 路径下的严格3分钟冒烟尚未形成新的付费运行证据。当前首版发布门禁仍为“阻断”，剩余必达项为严格3分钟冒烟和安静对白等六类端到端中文配音样片人工听审。用户已明确本次收尾不严格要求90分钟真实 API 长测，该流程保留为可选、待执行项，不再作为本次发布阻断原因。Task 9 已确认的“6/6通过”仅对应声源分离器听审，不作为本次端到端配音听审结论。
 
 | 验收项 | 当前状态 | 发布门槛 | 结论 |
 |---|---:|---:|---|
 | 离线自动化验收 | PASS | 全部指标达标 | 通过 |
-| 真实 API 冒烟 | PASS_CONNECTIVITY_PENDING_STRICT_RERUN | 修订后门禁须同时观察完成边界及有效源片段绑定 | 阻断 |
-| 真实 API 90分钟长测 | NOT_RUN_MISSING_LONG_MEDIA | 本地媒体就绪并在交互确认费用后通过 | 阻断 |
+| 真实 API 冒烟 | PENDING_DOTENV_STRICT_RERUN | 修订后门禁须同时观察完成边界及有效源片段绑定 | 阻断 |
+| 真实 API 90分钟长测 | NOT_RUN_MISSING_LONG_MEDIA（可选） | 如执行，须准备本地媒体并在交互中确认费用 | 不阻断本次收尾 |
 | 端到端主观听审 | PENDING（0/6） | 6/6通过 | 阻断 |
 | 最终回归与发布 | BLOCKED | 上述必达项完成后执行 | 暂不转 Ready |
 
@@ -37,7 +37,8 @@
 | 播放器 | IINA 1.4.4 |
 | 插件/伴随服务 | 当前 `feat/end-to-end-release` Release 构建及本机开发链接 |
 | 模型运行时 | Swift Release 进程内 MLX/Metal、Core ML、ONNX Runtime |
-| 凭据来源 | 仅 macOS Keychain：service `sts-live.gemini`、account `api-key` |
+| 现行凭据来源 | 固定 `.env`：源码验收优先仓库根目录，缺失时使用正式路径 |
+| 历史凭据来源（已废止） | macOS Keychain：service `sts-live.gemini`、account `api-key` |
 
 ## 三、离线自动化验收结果
 
@@ -72,11 +73,13 @@ scripts/run-acceptance.sh \
 2. Silero 六类固定样片 Python 参考一致性测试通过。
 3. 90分钟假服务会话完成10次主动轮换，并验证恢复句柄、输出序列和代次隔离。
 4. 分离器和 YAMNet 路由器均重新执行本机资格基准，未直接以历史报告替代本次测量。
-5. 仓库凭据扫描未读取 Keychain 值，扫描结果为零发现。
+5. 当时的仓库凭据扫描未读取 Keychain 值，扫描结果为零发现；该项仅为迁移前历史证据，已废止为现行凭据路径证明。
 
 ## 四、真实 API 验收记录
 
-2026年7月20日在沙箱外确认固定 Keychain 条目存在，查询未使用 `security ... -w`，未读取、输出或复制 API Key。其后执行首轮3分钟真实 API 冒烟，脚本仅通过 Keychain 读取凭据，运行期间未出现密码输入提示。首轮机器报告返回 `status=PASS`，12项连通性及资源检查全部通过。
+### （一）迁移前历史事实（已废止为现行凭据证据）
+
+2026年7月20日在沙箱外确认固定 Keychain 条目存在，查询未使用 `security ... -w`，未读取、输出或复制 API Key。其后执行首轮3分钟真实 API 冒烟，脚本仅通过 Keychain 读取凭据，运行期间未出现密码输入提示。首轮机器报告返回 `status=PASS`，12项连通性及资源检查全部通过。上述运行事实保持原样，但 Keychain 路径现已废止，不作为当前 dotenv 实现的发布证据。
 
 | 项目 | 实测结果 | 结论 |
 |---|---|---|
@@ -91,7 +94,18 @@ scripts/run-acceptance.sh \
 
 首轮连续翻译模式以音频输出、转写、故障、序列连续性和恢复连接作为可用性判据。Gemini Live Translation 为连续流式处理，服务器未返回逐轮 `turnComplete`，首轮报告记录 `completed_response_count=0`。该结果可证明连通性，但不足以证明修订后的完成边界和源片段绑定门禁，因此不作为最终发布证据。修订版 runner 将在 `endStream` 后等待客户端安静期完成，要求完成序列为 `[1]`，并核对全部输出属于同一受测源片段；相关并发、零输出和连接切换路径已由确定性单元测试覆盖，真实 API 仍需复跑。
 
-长测不得通过环境变量、命令行参数或其他文件获取凭据，也不得以用户对一般实施步骤的预授权替代脚本内费用确认。实际执行命令为：
+### （二）现行 dotenv 门禁
+
+本次真实 API 门禁固定为3分钟冒烟。源码验收应先无回显配置仓库根目录 `.env`；验收脚本优先读取该文件，仅在其不存在时读取正式路径 `~/Library/Application Support/com.colliderli.iina/plugins/.data/com.realpenn.sts-live/.env`：
+
+```bash
+scripts/configure-api-key.sh --project
+scripts/run-acceptance.sh --mode real-api-smoke --minutes 3
+```
+
+两类 `.env` 的包含目录权限为 `0700`、文件权限为 `0600`。验收程序不从旧 Keychain 条目、进程环境变量或命令行参数回退读取 API Key。当前记录尚无现行 dotenv 路径下严格3分钟冒烟的 `PASS` 报告，因此不得据历史连通性结果推定门禁已通过。
+
+90分钟真实 API 长测为可选流程，当前状态仍为待执行，不是本次收尾的必达项。如后续决定执行，凭据仍只按固定 `.env` 优先级读取，不得以进程环境变量或命令行参数传入 API Key，也不得以用户对一般实施步骤的预授权替代脚本内费用确认。执行命令为：
 
 ```bash
 scripts/run-acceptance.sh \
@@ -120,13 +134,13 @@ scripts/run-acceptance.sh \
 
 | 序号 | 工作事项 | 前置条件 | 完成标志 |
 |---:|---|---|---|
-| 1 | 配置 Gemini API Key | 用户在 IINA 安全输入框操作 | 已完成：固定 Keychain 条目存在 |
+| 1 | 配置 Gemini API Key | 运行 `scripts/configure-api-key.sh --project` 或使用 IINA 安全输入框 | 固定 `.env` 存在且权限检查通过 |
 | 2 | 复跑修订版3分钟真实 API 冒烟 | 已配置 Key；本机网络可用 | 完成边界、源片段绑定及其余检查全部通过 |
-| 3 | 准备90分钟长片媒体 | `STS_REAL_API_LONG_MEDIA` 指向不少于90分钟的本地媒体 | 本地媒体可读且时长符合要求 |
-| 4 | 执行90分钟真实 API 长片 | 用户在脚本中确认本次费用 | 机器报告 `status=PASS` |
-| 5 | 完成六类端到端听审 | 真实链路可运行；固定样片就绪 | 本节逐项填写并达到6/6通过 |
-| 6 | 执行最终回归 | 前五项完成 | `scripts/run-acceptance.sh --mode final` 返回 PASS |
-| 7 | 提交并更新 PR | 最终回归通过 | 提交验收记录，PR 转 Ready 后合并 |
+| 3 | 完成六类端到端听审 | 真实链路可运行；固定样片就绪 | 本节逐项填写并达到6/6通过 |
+| 4 | 执行最终回归 | 前三项完成 | `scripts/run-acceptance.sh --mode final` 返回 PASS |
+| 5 | 可选：准备90分钟长片媒体 | 决定执行长测；`STS_REAL_API_LONG_MEDIA` 指向不少于90分钟的本地媒体 | 本地媒体可读且时长符合要求 |
+| 6 | 可选：执行90分钟真实 API 长片 | 用户在脚本中确认本次费用 | 机器报告 `status=PASS`；不作为本次必达门禁 |
+| 7 | 提交并更新 PR | 必达门禁和最终回归通过 | 提交验收记录，PR 转 Ready 后合并 |
 
 ## 七、依据和证据位置
 
@@ -135,5 +149,5 @@ scripts/run-acceptance.sh \
 3. 分离器资格报告：`docs/benchmarks/separator-qualification.md`。
 4. 内容路由资格报告：`docs/benchmarks/router-qualification.md`。
 5. 本次离线机器报告：`.artifacts/acceptance-offline.json`。
-6. 本次真实 API 冒烟报告：`.artifacts/acceptance-real-api.json`、`.artifacts/acceptance-real-api.runner.json`、`.artifacts/acceptance-real-api.runner.time`。
-7. 90分钟真实 API 长测状态报告：`.artifacts/acceptance-real-long.json`。
+6. 迁移前真实 API 冒烟报告（历史、已废止为现行凭据证据）：`.artifacts/acceptance-real-api.json`、`.artifacts/acceptance-real-api.runner.json`、`.artifacts/acceptance-real-api.runner.time`。
+7. 可选90分钟真实 API 长测待执行状态报告：`.artifacts/acceptance-real-long.json`。
