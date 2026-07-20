@@ -131,7 +131,7 @@ public struct EphemeralTokenBroker: Sendable {
     )!
     public static let model = "models/gemini-3.5-live-translate-preview"
 
-    private let keychain: KeychainStore
+    private let apiKeyState: CachedAPIKeyState
     private let http: any EphemeralTokenHTTPClient
     private let now: @Sendable () -> Date
 
@@ -140,13 +140,13 @@ public struct EphemeralTokenBroker: Sendable {
         http: any EphemeralTokenHTTPClient = URLSessionEphemeralTokenHTTPClient(),
         now: @escaping @Sendable () -> Date = Date.init
     ) {
-        self.keychain = keychain
+        apiKeyState = CachedAPIKeyState(keychain: keychain)
         self.http = http
         self.now = now
     }
 
     public func issue() async throws -> EphemeralToken {
-        guard let apiKey = try keychain.load(), !apiKey.isEmpty else {
+        guard let apiKey = try await apiKeyState.requestCopy() else {
             throw EphemeralTokenBrokerError.missingAPIKey
         }
         defer { apiKey.erase() }
@@ -220,6 +220,42 @@ public struct EphemeralTokenBroker: Sendable {
             )
         )
         return try JSONEncoder().encode(request)
+    }
+}
+
+private actor CachedAPIKeyState {
+    private enum State {
+        case unloaded
+        case missing
+        case loaded(Secret)
+    }
+
+    private let keychain: KeychainStore
+    private var state = State.unloaded
+
+    init(keychain: KeychainStore) {
+        self.keychain = keychain
+    }
+
+    func requestCopy() throws -> Secret? {
+        switch state {
+        case .unloaded:
+            guard let loaded = try keychain.load() else {
+                state = .missing
+                return nil
+            }
+            guard !loaded.isEmpty else {
+                loaded.erase()
+                state = .missing
+                return nil
+            }
+            state = .loaded(loaded)
+            return loaded.copy()
+        case .missing:
+            return nil
+        case let .loaded(cached):
+            return cached.copy()
+        }
     }
 }
 

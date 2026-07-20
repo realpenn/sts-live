@@ -49,6 +49,12 @@ public final class Secret: @unchecked Sendable, CustomStringConvertible, CustomD
         return try storage.withUnsafeBytes(body)
     }
 
+    func copy() -> Secret {
+        lock.lock()
+        defer { lock.unlock() }
+        return Secret(copying: storage)
+    }
+
     public func erase() {
         lock.lock()
         defer { lock.unlock() }

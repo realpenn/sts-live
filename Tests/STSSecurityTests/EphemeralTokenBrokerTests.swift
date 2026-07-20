@@ -84,6 +84,61 @@ struct EphemeralTokenBrokerTests {
         #expect(token.newSessionsExpireAt <= token.expiresAt)
     }
 
+    @Test func sequentialIssuesLoadAPIKeyOnceAndUseFreshRequestCopies() async throws {
+        let backend = CountingTokenKeychainBackend(apiKey: "cached-api-key")
+        let http = FreshTokenHTTPClient(expectedAPIKey: "cached-api-key")
+        let broker = EphemeralTokenBroker(
+            keychain: KeychainStore(backend: backend),
+            http: http,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        _ = try await broker.issue()
+        _ = try await broker.issue()
+
+        #expect(backend.readCount == 1)
+        #expect(await http.receivedAPIKeys() == ["cached-api-key", "cached-api-key"])
+        #expect(await http.receivedDistinctRequestSecrets())
+        #expect(await http.allRequestSecretsAreErased())
+    }
+
+    @Test func concurrentIssuesAcrossBrokerCopiesShareOneAPIKeyLoad() async throws {
+        let backend = CountingTokenKeychainBackend(apiKey: "shared-api-key")
+        let http = FreshTokenHTTPClient(expectedAPIKey: "shared-api-key")
+        let broker = EphemeralTokenBroker(
+            keychain: KeychainStore(backend: backend),
+            http: http,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+        let brokerCopy = broker
+
+        async let first = broker.issue()
+        async let second = brokerCopy.issue()
+        _ = try await (first, second)
+
+        #expect(backend.readCount == 1)
+        #expect(await http.receivedAPIKeys().count == 2)
+    }
+
+    @Test func missingAPIKeyIsCachedAcrossBrokerCopies() async {
+        let backend = CountingTokenKeychainBackend()
+        let broker = EphemeralTokenBroker(
+            keychain: KeychainStore(backend: backend),
+            http: FreshTokenHTTPClient(expectedAPIKey: "unused"),
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+        let brokerCopy = broker
+
+        await #expect(throws: EphemeralTokenBrokerError.missingAPIKey) {
+            try await broker.issue()
+        }
+        await #expect(throws: EphemeralTokenBrokerError.missingAPIKey) {
+            try await brokerCopy.issue()
+        }
+
+        #expect(backend.readCount == 1)
+    }
+
     @Test func missingKeyAndServerFailuresHaveSanitizedDescriptions() async throws {
         let missingKeyBroker = EphemeralTokenBroker(
             keychain: KeychainStore(backend: InMemoryTokenKeychainBackend()),
@@ -215,6 +270,34 @@ private actor RecordingTokenHTTPClient: EphemeralTokenHTTPClient {
     }
 }
 
+private actor FreshTokenHTTPClient: EphemeralTokenHTTPClient {
+    private let expectedAPIKey: String
+    private var apiKeys: [String] = []
+    private var requestSecrets: [Secret] = []
+
+    init(expectedAPIKey: String) {
+        self.expectedAPIKey = expectedAPIKey
+    }
+
+    func send(_ request: TokenHTTPRequest) async throws -> TokenHTTPResponse {
+        request.apiKey.withUTF8String { apiKeys.append($0) }
+        requestSecrets.append(request.apiKey)
+        return TokenHTTPResponse(statusCode: 200, body: Data(#"{"name":"token"}"#.utf8))
+    }
+
+    func receivedAPIKeys() -> [String] {
+        apiKeys
+    }
+
+    func receivedDistinctRequestSecrets() -> Bool {
+        Set(requestSecrets.map(ObjectIdentifier.init)).count == requestSecrets.count
+    }
+
+    func allRequestSecretsAreErased() -> Bool {
+        requestSecrets.allSatisfy(\.isEmpty)
+    }
+}
+
 private struct ThrowingTokenHTTPClient: EphemeralTokenHTTPClient {
     func send(_: TokenHTTPRequest) async throws -> TokenHTTPResponse {
         throw TestTransportError()
@@ -250,6 +333,33 @@ private final class InMemoryTokenKeychainBackend: KeychainBackend, @unchecked Se
         defer { lock.unlock() }
         value = nil
     }
+}
+
+private final class CountingTokenKeychainBackend: KeychainBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private let value: Data?
+    private var reads = 0
+
+    init(apiKey: String? = nil) {
+        value = apiKey.map { Data($0.utf8) }
+    }
+
+    var readCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reads
+    }
+
+    func read(service _: String, account _: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        reads += 1
+        return value
+    }
+
+    func write(_: Data, service _: String, account _: String) throws {}
+
+    func delete(service _: String, account _: String) throws {}
 }
 
 private func readTestSecret(_ secret: Secret) -> String {
