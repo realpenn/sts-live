@@ -161,7 +161,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     private var emittedOriginalDegradation = false
     private var latestHandle: StoredResumeHandle?
     private var replayLedger: InputReplayLedger
-    private var replayCapacityWaiters: [CheckedContinuation<Void, Never>] = []
+    private var replayReservationQueue: [ReplayReservationRequest] = []
     private var recoveryReplayCursor: RecoveryReplayCursor?
 
     private var highestResponseSequence: UInt64 = 0
@@ -174,7 +174,6 @@ public actor ResilientTranslationSession: TranslationEngine {
 
     private var promotionPending = false
     private var inFlightSends = 0
-    private var promotionWaiters: [CheckedContinuation<Void, Never>] = []
     private var sendDrainWaiters: [CheckedContinuation<Void, Never>] = []
     private var handoffDrainWaiters: [HandoffDrainWaiter] = []
     private var candidateDrainWaiters: [CandidateDrainWaiter] = []
@@ -265,14 +264,7 @@ public actor ResilientTranslationSession: TranslationEngine {
     }
 
     public func sendAudio(_ chunk: TranslationInput) async throws {
-        while promotionPending {
-            await withCheckedContinuation { promotionWaiters.append($0) }
-        }
-        guard
-            let configuration,
-            chunk.generationID == configuration.generationID,
-            active != nil
-        else {
+        guard let configuration, chunk.generationID == configuration.generationID else {
             throw configuration == nil
                 ? TranslationEngineError.notOpen
                 : TranslationEngineError.generationMismatch
@@ -284,8 +276,8 @@ public actor ResilientTranslationSession: TranslationEngine {
             generationID: configuration.generationID,
             lifecycle: expectedLifecycle
         )
-        inFlightSends += 1
         do {
+            try Task.checkCancellation()
             try await submission.connection.candidate.engine.sendAudio(chunk)
             let releasedCapacity = replayLedger.finish(
                 submission.reservation,
@@ -300,6 +292,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             )
             sendFinished()
             pruneReplayLedger(capacityReleased: releasedCapacity)
+            if error is CancellationError { throw error }
             if self.active?.id == submission.connection.id {
                 await startRecovery(for: .fault)
             }
@@ -308,18 +301,15 @@ public actor ResilientTranslationSession: TranslationEngine {
     }
 
     public func endStream() async throws {
-        while promotionPending {
-            await withCheckedContinuation { promotionWaiters.append($0) }
-        }
-        guard let configuration, active != nil else { throw TranslationEngineError.notOpen }
+        guard let configuration else { throw TranslationEngineError.notOpen }
         let expectedLifecycle = lifecycle
         let submission = try await reserveReplayCommand(
             .endStream,
             generationID: configuration.generationID,
             lifecycle: expectedLifecycle
         )
-        inFlightSends += 1
         do {
+            try Task.checkCancellation()
             try await submission.connection.candidate.engine.endStream()
             let releasedCapacity = replayLedger.finish(
                 submission.reservation,
@@ -334,6 +324,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             )
             sendFinished()
             pruneReplayLedger(capacityReleased: releasedCapacity)
+            if error is CancellationError { throw error }
             if self.active?.id == submission.connection.id {
                 await startRecovery(for: .fault)
             }
@@ -421,7 +412,6 @@ public actor ResilientTranslationSession: TranslationEngine {
         rotationTimerTask = nil
 
         promotionPending = false
-        resumePromotionWaiters()
         let closing = active
         active = nil
         unhealthyConnectionIDs.removeAll(keepingCapacity: true)
@@ -433,7 +423,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         latestHandle = nil
         replayLedger.removeAll()
         recoveryReplayCursor = nil
-        resumeReplayCapacityWaiters()
+        failReplayReservationQueue(with: TranslationEngineError.notOpen)
         failureStartedAt = nil
         requestedProtectivePause = false
         emittedOriginalDegradation = false
@@ -469,8 +459,7 @@ public actor ResilientTranslationSession: TranslationEngine {
         promotionPending = true
         await waitForSendsToDrain()
         guard lifecycle == expectedLifecycle, configuration != nil else {
-            promotionPending = false
-            resumePromotionWaiters()
+            finishPromotion()
             await candidate.engine.close()
             throw TranslationEngineError.setupRejected
         }
@@ -481,8 +470,7 @@ public actor ResilientTranslationSession: TranslationEngine {
                 expectedReplayCursor,
                 lifecycle: expectedLifecycle
             ) else {
-                promotionPending = false
-                resumePromotionWaiters()
+                finishPromotion()
                 await candidate.engine.close()
                 throw TranslationEngineError.setupRejected
             }
@@ -492,8 +480,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             afterResponseSequence: startingReplayFloor
         )
         guard lifecycle == expectedLifecycle, configuration != nil else {
-            promotionPending = false
-            resumePromotionWaiters()
+            finishPromotion()
             await candidate.cancelPromotion()
             await candidate.engine.close()
             throw TranslationEngineError.setupRejected
@@ -508,8 +495,7 @@ public actor ResilientTranslationSession: TranslationEngine {
                 configuration != nil,
                 active?.id == old.id
             else {
-                promotionPending = false
-                resumePromotionWaiters()
+                finishPromotion()
                 await candidate.cancelPromotion()
                 await candidate.engine.close()
                 throw TranslationEngineError.setupRejected
@@ -530,8 +516,7 @@ public actor ResilientTranslationSession: TranslationEngine {
                 lifecycle: expectedLifecycle
             )
         else {
-            promotionPending = false
-            resumePromotionWaiters()
+            finishPromotion()
             await candidate.cancelPromotion()
             await candidate.engine.close()
             throw TranslationEngineError.setupRejected
@@ -546,9 +531,7 @@ public actor ResilientTranslationSession: TranslationEngine {
                     to: candidate
                 )
             } catch {
-                promotionPending = false
-                resumePromotionWaiters()
-                resumeReplayCapacityWaiters()
+                finishPromotion()
                 await candidate.cancelPromotion()
                 await candidate.engine.close()
                 throw error
@@ -558,9 +541,7 @@ public actor ResilientTranslationSession: TranslationEngine {
                 at: promotionTime,
                 lifecycle: expectedLifecycle
             ) else {
-                promotionPending = false
-                resumePromotionWaiters()
-                resumeReplayCapacityWaiters()
+                finishPromotion()
                 await candidate.cancelPromotion()
                 await candidate.engine.close()
                 throw TranslationEngineError.setupRejected
@@ -569,8 +550,7 @@ public actor ResilientTranslationSession: TranslationEngine {
 
         await candidate.commitPromotion()
         guard lifecycle == expectedLifecycle, configuration != nil else {
-            promotionPending = false
-            resumePromotionWaiters()
+            finishPromotion()
             await candidate.engine.close()
             throw TranslationEngineError.setupRejected
         }
@@ -590,8 +570,7 @@ public actor ResilientTranslationSession: TranslationEngine {
             lifecycle: expectedLifecycle,
             deadline: rotationDeadline
         )
-        promotionPending = false
-        resumePromotionWaiters()
+        finishPromotion()
 
         if let old {
             eventTasks.removeValue(forKey: old.id)?.cancel()
@@ -1351,28 +1330,92 @@ public actor ResilientTranslationSession: TranslationEngine {
         generationID: UInt64,
         lifecycle expectedLifecycle: UInt64
     ) async throws -> ReplaySubmission {
-        while true {
-            let connection = try validateReplaySubmission(
-                generationID: generationID,
-                lifecycle: expectedLifecycle
-            )
-            if let reservation = replayLedger.reserve(command) {
-                return ReplaySubmission(reservation: reservation, connection: connection)
+        _ = try validateReplaySubmission(
+            generationID: generationID,
+            lifecycle: expectedLifecycle
+        )
+        let requestID = UUID()
+        let cancellationState = ReplayReservationCancellationState()
+
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                replayReservationQueue.append(ReplayReservationRequest(
+                    id: requestID,
+                    command: command,
+                    generationID: generationID,
+                    lifecycle: expectedLifecycle,
+                    cancellationState: cancellationState,
+                    continuation: continuation
+                ))
+                drainReplayReservationQueue()
+            }
+        } onCancel: {
+            cancellationState.cancel()
+            Task { await self.cancelReplayReservation(id: requestID) }
+        }
+    }
+
+    private func drainReplayReservationQueue() {
+        guard !promotionPending else { return }
+
+        while let request = replayReservationQueue.first {
+            if request.cancellationState.isCancelled {
+                replayReservationQueue.removeFirst()
+                request.continuation.resume(throwing: CancellationError())
+                continue
             }
 
-            await startRecovery(for: .fault)
-            let revalidatedConnection = try validateReplaySubmission(
-                generationID: generationID,
-                lifecycle: expectedLifecycle
-            )
-            if let reservation = replayLedger.reserve(command) {
-                return ReplaySubmission(
-                    reservation: reservation,
-                    connection: revalidatedConnection
+            let connection: ActiveConnection
+            do {
+                connection = try validateReplaySubmission(
+                    generationID: request.generationID,
+                    lifecycle: request.lifecycle
                 )
+            } catch {
+                replayReservationQueue.removeFirst()
+                request.continuation.resume(throwing: error)
+                continue
             }
-            await withCheckedContinuation { replayCapacityWaiters.append($0) }
+
+            guard replayLedger.canReserve(request.command) else {
+                Task { await self.startRecovery(for: .fault) }
+                return
+            }
+            guard inFlightSends == 0 else { return }
+            guard let reservation = replayLedger.reserve(request.command) else {
+                assertionFailure("Replay capacity changed during actor-isolated grant")
+                return
+            }
+
+            replayReservationQueue.removeFirst()
+            inFlightSends += 1
+            request.continuation.resume(returning: ReplaySubmission(
+                reservation: reservation,
+                connection: connection
+            ))
+            return
         }
+    }
+
+    private func cancelReplayReservation(id: UUID) {
+        guard let index = replayReservationQueue.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let request = replayReservationQueue.remove(at: index)
+        request.continuation.resume(throwing: CancellationError())
+        drainReplayReservationQueue()
+    }
+
+    private func failReplayReservationQueue(with error: any Error) {
+        let requests = replayReservationQueue
+        replayReservationQueue.removeAll()
+        requests.forEach { $0.continuation.resume(throwing: error) }
+    }
+
+    private func finishPromotion() {
+        promotionPending = false
+        drainReplayReservationQueue()
     }
 
     private func validateReplaySubmission(
@@ -1392,7 +1435,7 @@ public actor ResilientTranslationSession: TranslationEngine {
 
     private func pruneReplayLedger(capacityReleased: Bool = false) {
         guard let latestHandle else {
-            if capacityReleased { resumeReplayCapacityWaiters() }
+            if capacityReleased { drainReplayReservationQueue() }
             return
         }
         let protectedCheckpoint = recoveryReplayCursor.map {
@@ -1400,14 +1443,8 @@ public actor ResilientTranslationSession: TranslationEngine {
         } ?? latestHandle.inputCheckpoint
         let prunedCommands = replayLedger.prune(through: protectedCheckpoint)
         if capacityReleased || prunedCommands {
-            resumeReplayCapacityWaiters()
+            drainReplayReservationQueue()
         }
-    }
-
-    private func resumeReplayCapacityWaiters() {
-        let waiters = replayCapacityWaiters
-        replayCapacityWaiters.removeAll()
-        waiters.forEach { $0.resume() }
     }
 
     private func sendFinished() {
@@ -1416,17 +1453,12 @@ public actor ResilientTranslationSession: TranslationEngine {
         let waiters = sendDrainWaiters
         sendDrainWaiters.removeAll()
         waiters.forEach { $0.resume() }
+        drainReplayReservationQueue()
     }
 
     private func waitForSendsToDrain() async {
         guard inFlightSends > 0 else { return }
         await withCheckedContinuation { sendDrainWaiters.append($0) }
-    }
-
-    private func resumePromotionWaiters() {
-        let waiters = promotionWaiters
-        promotionWaiters.removeAll()
-        waiters.forEach { $0.resume() }
     }
 }
 
@@ -1440,6 +1472,28 @@ private struct ActiveConnection: Sendable {
 private struct ReplaySubmission: Sendable {
     let reservation: InputReplayLedger.Reservation
     let connection: ActiveConnection
+}
+
+private struct ReplayReservationRequest {
+    let id: UUID
+    let command: InputReplayLedger.Command
+    let generationID: UInt64
+    let lifecycle: UInt64
+    let cancellationState: ReplayReservationCancellationState
+    let continuation: CheckedContinuation<ReplaySubmission, any Error>
+}
+
+private final class ReplayReservationCancellationState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.withLock { cancelled }
+    }
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+    }
 }
 
 private struct StoredResumeHandle: Equatable, Sendable {

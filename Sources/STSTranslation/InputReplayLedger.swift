@@ -50,14 +50,17 @@ struct InputReplayLedger: Sendable {
     }
 
     mutating func reserve(_ command: Command) -> Reservation? {
-        guard entries.count < maximumCommands,
-              retainedBytes + command.byteCount <= maximumBytes
-        else { return nil }
+        guard canReserve(command) else { return nil }
 
         nextSequence &+= 1
         entries[nextSequence] = Entry(command: command, state: .pending)
         retainedBytes += command.byteCount
         return Reservation(sequence: nextSequence)
+    }
+
+    func canReserve(_ command: Command) -> Bool {
+        entries.count < maximumCommands
+            && retainedBytes + command.byteCount <= maximumBytes
     }
 
     @discardableResult
