@@ -303,6 +303,7 @@ grep -Fq 'strict_smoke_checks' "$ROOT/scripts/run-acceptance.sh" || \
   fail "final acceptance must reject pre-hardening smoke reports"
 python3 - "$ROOT/Sources/STSRealAPIAcceptance/main.swift" <<'PY'
 import pathlib
+import re
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -317,7 +318,13 @@ assert warmup < recovery_group < resume < remaining_stream < await_group, (
 )
 assert "recoveryDeadlineExceeded" in source
 assert "clock.sleep(until: deadline)" in source
-assert "waitForCompletedResponses(1, seconds: 10)" in source
+assert "private static let responseCompletionWaitSeconds = 60" in source, (
+    "runner must name and bound the response-completion window at 60 seconds"
+)
+assert re.search(
+    r"waitForCompletedResponses\(\s*1,\s*seconds:\s*responseCompletionWaitSeconds\s*\)",
+    source,
+), "runner must use the named response-completion window"
 assert 'let expectedCompletionSequences: [UInt64] = [1]' in source
 assert '"source_binding_valid"' in source
 assert "segmentID: sourceSegmentID" in source

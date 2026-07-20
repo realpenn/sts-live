@@ -4,6 +4,8 @@ import STSTranslation
 
 @main
 enum STSRealAPIAcceptanceMain {
+    private static let responseCompletionWaitSeconds = 60
+
     static func main() async {
         do {
             try await run(arguments: Array(CommandLine.arguments.dropFirst()))
@@ -128,7 +130,9 @@ enum STSRealAPIAcceptanceMain {
             guard await observation.waitForUsableOutput(seconds: 60) else {
                 throw RealAPIAcceptanceError.usableOutputUnavailable
             }
-            guard await observation.waitForCompletedResponses(1, seconds: 10) else {
+            guard await observation.waitForCompletedResponses(
+                1, seconds: responseCompletionWaitSeconds
+            ) else {
                 throw RealAPIAcceptanceError.responseCompletionUnavailable
             }
             await session.close()
