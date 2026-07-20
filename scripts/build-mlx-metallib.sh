@@ -10,6 +10,7 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MLX_SWIFT_DIR="$ROOT/.build/checkouts/mlx-swift"
 KERNELS_DIR="$MLX_SWIFT_DIR/Source/Cmlx/mlx/mlx/backend/metal/kernels"
+MODULE_CACHE="${STS_MODULE_CACHE_DIR:-$ROOT/.build/module-cache}"
 
 if [[ ! -d "$KERNELS_DIR" ]]; then
   printf 'error: MLX Metal kernels are missing; run swift build first\n' >&2
@@ -17,8 +18,14 @@ if [[ ! -d "$KERNELS_DIR" ]]; then
 fi
 
 cd "$ROOT"
-swift build -c "$CONFIG" --product sts-model-bench
-OUT_DIR="$(cd "$ROOT" && swift build -c "$CONFIG" --show-bin-path)"
+mkdir -p "$MODULE_CACHE" "$MODULE_CACHE/metal"
+SWIFT_ENV=(
+  env
+  CLANG_MODULE_CACHE_PATH="$MODULE_CACHE"
+  SWIFTPM_MODULECACHE_OVERRIDE="$MODULE_CACHE"
+)
+"${SWIFT_ENV[@]}" swift build --disable-sandbox -c "$CONFIG" --product sts-model-bench
+OUT_DIR="$("${SWIFT_ENV[@]}" swift build --disable-sandbox -c "$CONFIG" --show-bin-path)"
 METAL_SRCS=()
 while IFS= read -r source; do
   METAL_SRCS+=("$source")
@@ -36,6 +43,7 @@ METAL_FLAGS=(
   -Wall
   -Wextra
   -fno-fast-math
+  "-fmodules-cache-path=$MODULE_CACHE/metal"
   -Wno-c++17-extensions
   -Wno-c++20-extensions
 )

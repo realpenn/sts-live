@@ -29,6 +29,7 @@ let package = Package(
         .executable(name: "sts-live-sidecar", targets: ["STSLiveSidecar"]),
         .executable(name: "sts-fake-sidecar", targets: ["STSFakeSidecar"]),
         .executable(name: "sts-model-bench", targets: ["STSModelBench"]),
+        .executable(name: "sts-real-api-acceptance", targets: ["STSRealAPIAcceptance"]),
     ],
     dependencies: [
         .package(
@@ -118,6 +119,10 @@ let package = Package(
             name: "STSModelBench",
             dependencies: ["STSModels"]
         ),
+        .executableTarget(
+            name: "STSRealAPIAcceptance",
+            dependencies: ["STSSecurity", "STSTranslation"]
+        ),
         .testTarget(
             name: "STSCoreTests",
             dependencies: [
@@ -191,6 +196,20 @@ let package = Package(
                 "STSCore",
                 "STSFakeGemini",
                 "STSSecurity",
+                "STSTranslation",
+                .product(name: "Testing", package: "swift-testing"),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
+            name: "AcceptanceTests",
+            dependencies: [
+                "STSAudio",
+                "STSCore",
+                "STSMedia",
+                "STSProtocol",
+                "STSSecurity",
+                "STSService",
                 "STSTranslation",
                 .product(name: "Testing", package: "swift-testing"),
             ],
