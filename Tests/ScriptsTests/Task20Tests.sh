@@ -331,6 +331,7 @@ failure_path = source[failure_catch:run_end]
 assert "let report = try await writeReport(" in success_path
 assert "let originalError = error" in failure_path
 assert "try? await writeReport(" in failure_path
+assert "forceFailure: true" in failure_path
 assert failure_path.index("try? await writeReport(") < failure_path.index(
     "throw originalError"
 )

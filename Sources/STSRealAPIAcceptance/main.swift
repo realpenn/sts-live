@@ -153,7 +153,8 @@ enum STSRealAPIAcceptanceMain {
                 durationSeconds: options.durationSeconds,
                 configuration: configuration,
                 observation: observation,
-                to: options.report
+                to: options.report,
+                forceFailure: true
             )
             throw originalError
         }
@@ -164,14 +165,16 @@ enum STSRealAPIAcceptanceMain {
         durationSeconds: Int,
         configuration: TranslationConfiguration,
         observation: RealAPIObservation,
-        to reportURL: URL
+        to reportURL: URL,
+        forceFailure: Bool = false
     ) async throws -> RealAPIAcceptanceReport {
         let snapshot = await observation.snapshot()
         let report = RealAPIAcceptanceReport(
             mode: mode,
             durationSeconds: durationSeconds,
             configuration: configuration,
-            snapshot: snapshot
+            snapshot: snapshot,
+            forceFailure: forceFailure
         )
         try report.write(to: reportURL)
         return report
@@ -351,7 +354,7 @@ private enum SmokeOperation: CaseIterable, Hashable, Sendable {
     case streamed
 }
 
-private enum AcceptanceMode: String, Codable {
+enum AcceptanceMode: String, Codable {
     case diagnostic
     case smoke
     case long
@@ -548,7 +551,7 @@ private actor RealAPIObservation {
     }
 }
 
-private struct RealAPIObservationSnapshot {
+struct RealAPIObservationSnapshot {
     let ephemeralTokenSucceeded: Bool
     let reconnectCount: Int
     let outputCount: Int
@@ -567,7 +570,7 @@ private struct RealAPIObservationSnapshot {
     let streamFailed: Bool
 }
 
-private struct RealAPIAcceptanceReport: Encodable {
+struct RealAPIAcceptanceReport: Encodable {
     let schemaVersion = 1
     let generatedAt = ISO8601DateFormatter().string(from: Date())
     let mode: AcceptanceMode
@@ -594,7 +597,8 @@ private struct RealAPIAcceptanceReport: Encodable {
         mode: AcceptanceMode,
         durationSeconds: Int,
         configuration: TranslationConfiguration,
-        snapshot: RealAPIObservationSnapshot
+        snapshot: RealAPIObservationSnapshot,
+        forceFailure: Bool = false
     ) {
         self.mode = mode
         self.durationSeconds = durationSeconds
@@ -630,7 +634,7 @@ private struct RealAPIAcceptanceReport: Encodable {
             "generation_isolation": snapshot.wrongGenerationCount == 0,
             "no_translation_faults": snapshot.faultCount == 0 && !snapshot.streamFailed,
         ]
-        status = checks.values.allSatisfy { $0 } ? "PASS" : "FAIL"
+        status = forceFailure || !checks.values.allSatisfy { $0 } ? "FAIL" : "PASS"
         metrics = Metrics(
             reconnectCount: snapshot.reconnectCount,
             outputCount: snapshot.outputCount,

@@ -202,6 +202,15 @@ let package = Package(
             linkerSettings: testLinkerSettings
         ),
         .testTarget(
+            name: "STSRealAPIAcceptanceTests",
+            dependencies: [
+                "STSRealAPIAcceptance",
+                "STSTranslation",
+                .product(name: "Testing", package: "swift-testing"),
+            ],
+            linkerSettings: testLinkerSettings
+        ),
+        .testTarget(
             name: "AcceptanceTests",
             dependencies: [
                 "STSAudio",
