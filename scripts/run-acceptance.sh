@@ -507,7 +507,7 @@ case "$MODE" in
       exit 0
     fi
     if [[ $REQUIRE_COST_CONFIRMATION -ne 1 ]]; then
-      write_status "NOT_RUN_COST_CONFIRMATION_REQUIRED"
+      write_status "NOT_RUN_COST_NOT_CONFIRMED"
       die "real-api-long requires --require-cost-confirmation"
     fi
     if [[ ! -t 0 || ! -t 1 ]]; then

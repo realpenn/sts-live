@@ -91,6 +91,45 @@ acceptance_api_key_fixture='task-4-secret-fixture'
 printf 'GEMINI_API_KEY=%s\n' "$acceptance_api_key_fixture" \
   >"$STS_IINA_DATA_ROOT/.env"
 chmod 600 "$STS_IINA_DATA_ROOT/.env"
+printf 'GEMINI_API_KEY=%s\n' "$acceptance_api_key_fixture" \
+  >"$acceptance_root/.env"
+chmod 600 "$acceptance_root/.env"
+
+mkdir -p "$acceptance_root/.build/release"
+cat >"$acceptance_root/.build/release/sts-real-api-acceptance" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >"${STS_RUNNER_ARGS_LOG:?}"
+exit 97
+EOF
+chmod +x "$acceptance_root/.build/release/sts-real-api-acceptance"
+
+no_flag_report="$TMP/no-cost-flag.json"
+no_flag_output="$TMP/no-cost-flag.out"
+no_flag_runner_args="$TMP/no-cost-flag-runner-args.log"
+if STS_RUNNER_ARGS_LOG="$no_flag_runner_args" \
+  "$acceptance_script" \
+    --mode real-api-long \
+    --duration 90m \
+    --report "$no_flag_report" >"$no_flag_output" 2>&1
+then
+  fail "real API long run without cost flag unexpectedly passed"
+fi
+python3 - "$no_flag_report" "$acceptance_api_key_fixture" <<'PY'
+import json
+import sys
+
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert report["mode"] == "real-api-long"
+assert report["status"] == "NOT_RUN_COST_NOT_CONFIRMED"
+assert report["cost_confirmation"] is False
+assert report["credential_source"] == "fixed dotenv file"
+assert sys.argv[2] not in json.dumps(report)
+PY
+[[ ! -e "$no_flag_runner_args" ]] || \
+  fail "real API runner started without cost confirmation"
+if grep -Fq "$acceptance_api_key_fixture" "$no_flag_output"; then
+  fail "cost confirmation failure exposed the credential fixture"
+fi
 
 cost_report="$TMP/cost.json"
 if "$acceptance_script" \
