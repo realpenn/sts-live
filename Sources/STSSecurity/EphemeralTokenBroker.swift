@@ -114,7 +114,7 @@ public enum EphemeralTokenBrokerError: Error, Equatable, CustomStringConvertible
     public var description: String {
         switch self {
         case .missingAPIKey:
-            "No Gemini API key is stored in Keychain"
+            "No Gemini API key is configured in the dotenv credential file"
         case .invalidResponse:
             "Gemini token service returned an invalid response"
         case let .httpStatus(status):
@@ -131,22 +131,22 @@ public struct EphemeralTokenBroker: Sendable {
     )!
     public static let model = "models/gemini-3.5-live-translate-preview"
 
-    private let keychain: KeychainStore
+    private let credentials: any CredentialStore
     private let http: any EphemeralTokenHTTPClient
     private let now: @Sendable () -> Date
 
     public init(
-        keychain: KeychainStore = KeychainStore(),
+        credentials: any CredentialStore,
         http: any EphemeralTokenHTTPClient = URLSessionEphemeralTokenHTTPClient(),
         now: @escaping @Sendable () -> Date = Date.init
     ) {
-        self.keychain = keychain
+        self.credentials = credentials
         self.http = http
         self.now = now
     }
 
     public func issue() async throws -> EphemeralToken {
-        guard let apiKey = try keychain.load(), !apiKey.isEmpty else {
+        guard let apiKey = try credentials.load(), !apiKey.isEmpty else {
             throw EphemeralTokenBrokerError.missingAPIKey
         }
         defer { apiKey.erase() }

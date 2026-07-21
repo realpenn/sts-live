@@ -39,6 +39,62 @@ function fileSystem(readResults: Array<string | undefined> = []): SidecarFileSys
 }
 
 describe("SidecarManager", () => {
+  it("opens the sidecar dotenv configuration window", async () => {
+    const utils = utilities({
+      exec: vi.fn(async () => ({ status: 0, stdout: "", stderr: "" })),
+    });
+    const manager = new SidecarManager({
+      utils,
+      files: fileSystem(),
+      health: { check: vi.fn() },
+      wait: vi.fn(),
+      log: vi.fn(),
+    });
+
+    await expect(manager.configureAPIKey()).resolves.toBe(true);
+    expect(utils.exec).toHaveBeenCalledWith(
+      "/plugin-data/bin/sts-live-sidecar",
+      ["--configure-api-key", "--data-root", "/plugin-data"],
+      undefined,
+      expect.any(Function),
+      expect.any(Function),
+    );
+  });
+
+  it("reports false when the dotenv configuration window is cancelled", async () => {
+    const utils = utilities({
+      exec: vi.fn(async () => ({ status: 2, stdout: "", stderr: "" })),
+    });
+    const manager = new SidecarManager({
+      utils,
+      files: fileSystem(),
+      health: { check: vi.fn() },
+      wait: vi.fn(),
+      log: vi.fn(),
+    });
+
+    await expect(manager.configureAPIKey()).resolves.toBe(false);
+  });
+
+  it("redacts and reports false when the configuration process cannot launch", async () => {
+    const logs: string[] = [];
+    const utils = utilities({
+      exec: vi.fn(async () => {
+        throw new Error("Authorization: Bearer config-secret");
+      }),
+    });
+    const manager = new SidecarManager({
+      utils,
+      files: fileSystem(),
+      health: { check: vi.fn() },
+      wait: vi.fn(),
+      log: (_level, message) => logs.push(message),
+    });
+
+    await expect(manager.configureAPIKey()).resolves.toBe(false);
+    expect(logs).toEqual(["Authorization: Bearer [REDACTED]"]);
+  });
+
   it("reports a stable error when the installed binary is missing", async () => {
     const manager = new SidecarManager({
       utils: utilities({ fileInPath: () => false }),

@@ -30,6 +30,21 @@ struct ResilientSessionTests {
         #expect(emittedEventCount == 9)
     }
 
+    @Test func finalizedFailedCommandReleasesReplayCapacity() throws {
+        var ledger = InputReplayLedger(maximumBytes: 3_200, maximumCommands: 1)
+        let failedReservation = ledger.reserve(.audio(.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 15
+        )))
+        let failed = try #require(failedReservation)
+
+        ledger.finish(failed, succeeded: false)
+
+        #expect(ledger.reserve(.endStream) != nil)
+        #expect(ledger.successfulCommands(after: 0).isEmpty)
+    }
+
     @Test func proactiveRotationIsMakeBeforeBreakAndDropsReplayAndOldConnectionEvents() async throws {
         let clock = TestSessionClock()
         let old = ScriptedTranslationEngine()
@@ -719,45 +734,817 @@ struct ResilientSessionTests {
         collector.cancel()
     }
 
-    @Test func explicitResumeRejectsHandleSupersededDuringPromotionPreparation() async throws {
+    @Test func explicitResumeReplaysContinuousAudioAfterSupersededHandle() async throws {
         let clock = TestSessionClock()
         let old = ScriptedTranslationEngine()
-        let staleCandidate = ScriptedTranslationEngine()
-        let promotionGate = AsyncGate()
+        let candidate = ScriptedTranslationEngine()
+        let setupGate = CancellationGate()
         let factory = ScriptedEngineFactory(
             clock: clock,
             plans: [
                 .candidate(old),
-                .candidate(staleCandidate, promotion: promotionGate),
+                .candidate(candidate, setup: setupGate),
             ]
         )
         let session = ResilientTranslationSession(factory: factory, clock: clock)
         let recorder = ResilientEventRecorder()
         let collector = record(session.events(), into: recorder)
         try await session.open(.japaneseToSimplifiedChinese(generationID: 40))
-        await old.emit(.session(generationID: 40, .resumableHandle("old-handle")))
+        await old.emit(.session(generationID: 40, .resumableHandle("H1")))
         try await recorder.waitForEvent(.session(
             generationID: 40,
-            .resumableHandle("old-handle")
+            .resumableHandle("H1")
         ))
+        let before = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 40
+        )
+        try await session.sendAudio(before)
 
-        let resuming = Task { try await session.resume(handle: "old-handle") }
-        try await promotionGate.waitForWaiterCount(1)
-        await old.emit(.session(generationID: 40, .resumableHandle("new-handle")))
+        let resuming = Task { try await session.resume(handle: "H1") }
+        try await factory.waitForRequestCount(2)
+        await old.emit(.session(generationID: 40, .resumableHandle("H2")))
         try await recorder.waitForEvent(.session(
             generationID: 40,
-            .resumableHandle("new-handle")
+            .resumableHandle("H2")
         ))
-        await promotionGate.open()
+        let during = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 40
+        )
+        try await session.sendAudio(during)
+        await setupGate.open()
 
-        await #expect(throws: TranslationEngineError.setupRejected) {
-            try await resuming.value
-        }
-        #expect(await factory.promotedCount == 1)
-        #expect(await old.closeCount == 0)
-        #expect(await staleCandidate.closeCount == 1)
+        try await resuming.value
+        #expect(await candidate.sentInputs == [before, during])
+        #expect(await candidate.endStreamCount == 0)
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        try await recorder.waitForEvent(.session(
+            generationID: 40,
+            .recovery(.reconnected)
+        ))
         await session.close()
         collector.cancel()
+    }
+
+    @Test func endStreamReplaysAfterAudioInSubmissionOrder() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let setupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .candidate(candidate, setup: setupGate)]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 41))
+        await old.emit(.session(generationID: 41, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 41,
+            .resumableHandle("H1")
+        ))
+        let audio = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 41
+        )
+        try await session.sendAudio(audio)
+
+        let resuming = Task { try await session.resume(handle: "H1") }
+        try await factory.waitForRequestCount(2)
+        try await session.endStream()
+        await setupGate.open()
+
+        try await resuming.value
+        #expect(await candidate.submittedCommands == [.audio(audio), .endStream])
+        #expect(await candidate.sentInputs == [audio])
+        #expect(await candidate.endStreamCount == 1)
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        try await recorder.waitForEvent(.session(
+            generationID: 41,
+            .recovery(.reconnected)
+        ))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func sameHandleRetryRetainsReplayCommands() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .failure(.setup), .candidate(candidate)]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 42))
+        await old.emit(.session(generationID: 42, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 42,
+            .resumableHandle("H1")
+        ))
+        let audio = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 42
+        )
+        try await session.sendAudio(audio)
+
+        await #expect(throws: ScriptedFailure.self) {
+            try await session.resume(handle: "H1")
+        }
+        try await session.resume(handle: "H1")
+
+        #expect(await factory.requests.map(\.resumeHandle) == [nil, "H1", "H1"])
+        #expect(await candidate.sentInputs == [audio])
+        #expect(await candidate.endStreamCount == 0)
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        try await recorder.waitForEvent(.session(
+            generationID: 42,
+            .recovery(.reconnected)
+        ))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func newerHandleRetryPrunesCoveredCommands() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let failedSetupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .failure(.setup, setup: failedSetupGate),
+                .candidate(candidate),
+            ]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 43))
+        await old.emit(.session(generationID: 43, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 43,
+            .resumableHandle("H1")
+        ))
+        let covered = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 43
+        )
+        let afterNewHandle = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 43
+        )
+        try await session.sendAudio(covered)
+
+        let firstResume = Task { try await session.resume(handle: "H1") }
+        try await factory.waitForRequestCount(2)
+        await old.emit(.session(generationID: 43, .resumableHandle("H2")))
+        try await recorder.waitForEvent(.session(
+            generationID: 43,
+            .resumableHandle("H2")
+        ))
+        try await session.sendAudio(afterNewHandle)
+        await failedSetupGate.open()
+        await #expect(throws: ScriptedFailure.self) {
+            try await firstResume.value
+        }
+        try await session.resume(handle: "H2")
+
+        #expect(await factory.requests.map(\.resumeHandle) == [nil, "H1", "H2"])
+        #expect(await candidate.sentInputs == [afterNewHandle])
+        #expect(await candidate.endStreamCount == 0)
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        try await recorder.waitForEvent(.session(
+            generationID: 43,
+            .recovery(.reconnected)
+        ))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func failedOldSendIsNotReplayed() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine(sendErrors: [.send])
+        let candidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .candidate(candidate)]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 44))
+        await old.emit(.session(generationID: 44, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 44,
+            .resumableHandle("H1")
+        ))
+        let failed = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 44
+        )
+
+        await #expect(throws: ScriptedFailure.self) {
+            try await session.sendAudio(failed)
+        }
+        try await recorder.waitForEvent(.session(
+            generationID: 44,
+            .recovery(.reconnected)
+        ))
+
+        #expect(await old.sentInputs.isEmpty)
+        #expect(await candidate.sentInputs.isEmpty)
+        #expect(await candidate.endStreamCount == 0)
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        #expect((await recorder.events).contains(.session(
+            generationID: 44,
+            .recovery(.reconnecting(attempt: 1, retryDelay: nil))
+        )))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func replayFailureCancelsCandidateAndKeepsPredecessor() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let failedCandidate = ScriptedTranslationEngine(sendErrors: [.send])
+        let replacement = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(failedCandidate),
+                .candidate(replacement),
+            ]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 45))
+        await old.emit(.session(generationID: 45, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 45,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 45
+        )
+        let second = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 45
+        )
+        try await session.sendAudio(first)
+
+        await #expect(throws: ScriptedFailure.self) {
+            try await session.resume(handle: "H1")
+        }
+        #expect(await failedCandidate.sentInputs.isEmpty)
+        #expect(await failedCandidate.endStreamCount == 0)
+        #expect(await failedCandidate.closeCount == 1)
+        #expect(await old.closeCount == 0)
+        try await session.sendAudio(second)
+        try await session.resume(handle: "H1")
+
+        #expect(await replacement.sentInputs == [first, second])
+        #expect(await replacement.endStreamCount == 0)
+        #expect(await old.closeCount == 1)
+        #expect(await replacement.closeCount == 0)
+        try await recorder.waitForEvent(.session(
+            generationID: 45,
+            .recovery(.reconnected)
+        ))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func replayCapacityBackpressuresAndCloseReleasesWaiter() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let blockedCandidate = ScriptedTranslationEngine()
+        let setupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .candidate(blockedCandidate, setup: setupGate)]
+        )
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: .seconds(60),
+            replayLedgerMaximumCommands: 1
+        )
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 46))
+        await old.emit(.session(generationID: 46, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 46,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 46
+        )
+        let second = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 46
+        )
+        try await session.sendAudio(first)
+        let outcome = SendOutcomeRecorder()
+        let waitingSend = Task {
+            do {
+                try await session.sendAudio(second)
+                await outcome.record(.succeeded)
+            } catch let error as TranslationEngineError {
+                await outcome.record(.engineError(error))
+            } catch {
+                await outcome.record(.unexpectedError)
+            }
+        }
+        try await factory.waitForRequestCount(2)
+
+        #expect(await outcome.value == nil)
+        #expect((await recorder.events).contains(.session(
+            generationID: 46,
+            .recovery(.reconnecting(attempt: 1, retryDelay: nil))
+        )))
+        await session.close()
+        await waitingSend.value
+        try await blockedCandidate.waitForCloseCount(1)
+
+        #expect(await outcome.value == .engineError(.notOpen))
+        #expect(await old.sentInputs == [first])
+        #expect(await blockedCandidate.sentInputs.isEmpty)
+        #expect(await blockedCandidate.endStreamCount == 0)
+        #expect(await old.closeCount == 1)
+        #expect(await blockedCandidate.closeCount == 1)
+        collector.cancel()
+    }
+
+    @Test func replayCapacityContinuesOnPromotedConnectionAfterNewHandle() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .candidate(candidate)]
+        )
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: .seconds(60),
+            replayLedgerMaximumCommands: 1
+        )
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 50))
+        await old.emit(.session(generationID: 50, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 50,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 50
+        )
+        let second = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 50
+        )
+        try await session.sendAudio(first)
+        let outcome = SendOutcomeRecorder()
+        let waitingSend = Task {
+            do {
+                try await session.sendAudio(second)
+                await outcome.record(.succeeded)
+            } catch let error as TranslationEngineError {
+                await outcome.record(.engineError(error))
+            } catch {
+                await outcome.record(.unexpectedError)
+            }
+        }
+        try await recorder.waitForEvent(.session(
+            generationID: 50,
+            .recovery(.reconnected)
+        ))
+        #expect(await outcome.value == nil)
+        #expect(await candidate.sentInputs == [first])
+
+        await candidate.emit(.session(generationID: 50, .resumableHandle("H2")))
+        try await recorder.waitForEvent(.session(
+            generationID: 50,
+            .resumableHandle("H2")
+        ))
+        await waitingSend.value
+
+        #expect(await outcome.value == .succeeded)
+        #expect(await candidate.sentInputs == [first, second])
+        #expect(await candidate.endStreamCount == 0)
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func capacityWaiterDoesNotCrossPromotionBarrierOnPredecessor() async throws {
+        let clock = TestSessionClock()
+        let promotionGate = AsyncGate()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(candidate, promotion: promotionGate),
+            ]
+        )
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: .seconds(60),
+            replayLedgerMaximumCommands: 1
+        )
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 51))
+        await old.emit(.session(generationID: 51, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 51,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 51
+        )
+        let queued = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 51
+        )
+        try await session.sendAudio(first)
+        let outcome = SendOutcomeRecorder()
+        let waitingSend = Task {
+            do {
+                try await session.sendAudio(queued)
+                await outcome.record(.succeeded)
+            } catch let error as TranslationEngineError {
+                await outcome.record(.engineError(error))
+            } catch is CancellationError {
+                await outcome.record(.cancelled)
+            } catch {
+                await outcome.record(.unexpectedError)
+            }
+        }
+        try await factory.waitForRequestCount(2)
+        try await promotionGate.waitForWaiterCount(1)
+        await old.emit(.session(generationID: 51, .resumableHandle("H2")))
+        try await recorder.waitForEvent(.session(
+            generationID: 51,
+            .resumableHandle("H2")
+        ))
+
+        #expect(await outcome.value == nil)
+        #expect(await old.sentInputs == [first])
+        await promotionGate.open()
+        await waitingSend.value
+
+        #expect(await outcome.value == .succeeded)
+        #expect(await old.sentInputs == [first])
+        #expect(await old.endStreamCount == 0)
+        #expect(await candidate.submittedCommands == [.audio(first), .audio(queued)])
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        try await recorder.waitForEvent(.session(
+            generationID: 51,
+            .recovery(.reconnected)
+        ))
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func replayCapacityWaitersPreserveFIFOOrder() async throws {
+        let clock = TestSessionClock()
+        let setupGate = CancellationGate()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .candidate(candidate, setup: setupGate)]
+        )
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: .seconds(60),
+            replayLedgerMaximumBytes: 6_400,
+            replayLedgerMaximumCommands: 3
+        )
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 52))
+        await old.emit(.session(generationID: 52, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 52,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 52
+        )
+        let waiterOne = TranslationInput.silence(
+            milliseconds: 200,
+            mediaRange: 0.1..<0.3,
+            segmentID: 2,
+            generationID: 52
+        )
+        try await session.sendAudio(first)
+
+        let firstOutcome = SendOutcomeRecorder()
+        let firstWaiter = Task {
+            do {
+                try await session.sendAudio(waiterOne)
+                await firstOutcome.record(.succeeded)
+            } catch let error as TranslationEngineError {
+                await firstOutcome.record(.engineError(error))
+            } catch is CancellationError {
+                await firstOutcome.record(.cancelled)
+            } catch {
+                await firstOutcome.record(.unexpectedError)
+            }
+        }
+        try await factory.waitForRequestCount(2)
+        let secondOutcome = SendOutcomeRecorder()
+        let secondWaiter = Task {
+            do {
+                try await session.endStream()
+                await secondOutcome.record(.succeeded)
+            } catch let error as TranslationEngineError {
+                await secondOutcome.record(.engineError(error))
+            } catch is CancellationError {
+                await secondOutcome.record(.cancelled)
+            } catch {
+                await secondOutcome.record(.unexpectedError)
+            }
+        }
+        await setupGate.open()
+        try await recorder.waitForEvent(.session(
+            generationID: 52,
+            .recovery(.reconnected)
+        ))
+        await candidate.emit(.session(generationID: 52, .resumableHandle("H2")))
+        try await recorder.waitForEvent(.session(
+            generationID: 52,
+            .resumableHandle("H2")
+        ))
+        await firstWaiter.value
+        await secondWaiter.value
+
+        #expect(await firstOutcome.value == .succeeded)
+        #expect(await secondOutcome.value == .succeeded)
+        #expect(await old.submittedCommands == [.audio(first)])
+        #expect(await candidate.submittedCommands == [
+            .audio(first),
+            .audio(waiterOne),
+            .endStream,
+        ])
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func cancelledReplayCapacityWaiterNeverSends() async throws {
+        let clock = TestSessionClock()
+        let setupGate = CancellationGate()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(old), .candidate(candidate, setup: setupGate)]
+        )
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: .seconds(60),
+            replayLedgerMaximumCommands: 1
+        )
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 53))
+        await old.emit(.session(generationID: 53, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 53,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 53
+        )
+        let cancelled = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 53
+        )
+        try await session.sendAudio(first)
+        let waitingSend = Task { () -> SendOutcome in
+            do {
+                try await session.sendAudio(cancelled)
+                return .succeeded
+            } catch let error as TranslationEngineError {
+                return .engineError(error)
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                return .unexpectedError
+            }
+        }
+        try await factory.waitForRequestCount(2)
+        waitingSend.cancel()
+        await setupGate.open()
+        try await recorder.waitForEvent(.session(
+            generationID: 53,
+            .recovery(.reconnected)
+        ))
+        await candidate.emit(.session(generationID: 53, .resumableHandle("H2")))
+        try await recorder.waitForEvent(.session(
+            generationID: 53,
+            .resumableHandle("H2")
+        ))
+
+        #expect(await waitingSend.value == .cancelled)
+        #expect(await old.submittedCommands == [.audio(first)])
+        #expect(await candidate.submittedCommands == [.audio(first)])
+        #expect(await old.closeCount == 1)
+        #expect(await candidate.closeCount == 0)
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func staleCapacityRecoveryTriggerDoesNotStartSecondRecovery() async throws {
+        let clock = TestSessionClock()
+        let candidateSetupGate = CancellationGate()
+        let candidatePromotionGate = AsyncGate()
+        let unwantedSetupGate = CancellationGate()
+        let triggerExecutor = ControlledCapacityRecoveryTriggerExecutor()
+        let old = ScriptedTranslationEngine()
+        let candidate = ScriptedTranslationEngine()
+        let unwantedCandidate = ScriptedTranslationEngine()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(
+                    candidate,
+                    setup: candidateSetupGate,
+                    promotion: candidatePromotionGate
+                ),
+                .candidate(unwantedCandidate, setup: unwantedSetupGate),
+            ]
+        )
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: .seconds(60),
+            replayLedgerMaximumCommands: 1,
+            capacityRecoveryTriggerExecutor: { operation in
+                await triggerExecutor.execute(operation)
+            }
+        )
+        let recorder = ResilientEventRecorder()
+        let collector = record(session.events(), into: recorder)
+        try await session.open(.japaneseToSimplifiedChinese(generationID: 54))
+        await old.emit(.session(generationID: 54, .resumableHandle("H1")))
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .resumableHandle("H1")
+        ))
+        let first = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 54
+        )
+        let queued = TranslationInput.silence(
+            mediaRange: 0.1..<0.2,
+            segmentID: 2,
+            generationID: 54
+        )
+        try await session.sendAudio(first)
+
+        await old.emit(.fault(generationID: 54, .disconnected))
+        try await factory.waitForRequestCount(2)
+        let reconnecting = TranslationEvent.session(
+            generationID: 54,
+            .recovery(.reconnecting(attempt: 1, retryDelay: nil))
+        )
+        try await recorder.waitForEvent(reconnecting)
+
+        let waitingSend = Task { try await session.sendAudio(queued) }
+        try await triggerExecutor.waitForScheduledCount(1)
+        await candidateSetupGate.open()
+        try await candidatePromotionGate.waitForWaiterCount(1)
+        await old.emit(.session(generationID: 54, .resumableHandle("H2")))
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .resumableHandle("H2")
+        ))
+        await candidatePromotionGate.open()
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .recovery(.reconnected)
+        ))
+        try await waitingSend.value
+        #expect(await candidate.submittedCommands == [.audio(first), .audio(queued)])
+
+        await triggerExecutor.runAllAndOpen()
+        await candidate.emit(.session(generationID: 54, .resumableHandle("H3")))
+        try await recorder.waitForEvent(.session(
+            generationID: 54,
+            .resumableHandle("H3")
+        ))
+
+        #expect(await factory.requestCount == 2)
+        #expect((await recorder.events).filter { $0 == reconnecting }.count == 1)
+        await session.close()
+        collector.cancel()
+    }
+
+    @Test func closeClearsReplayStateAcrossGeneration() async throws {
+        let clock = TestSessionClock()
+        let old = ScriptedTranslationEngine()
+        let staleCandidate = ScriptedTranslationEngine()
+        let nextGeneration = ScriptedTranslationEngine()
+        let setupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [
+                .candidate(old),
+                .candidate(staleCandidate, setup: setupGate),
+                .candidate(nextGeneration),
+            ]
+        )
+        let firstSession = ResilientTranslationSession(factory: factory, clock: clock)
+        let firstRecorder = ResilientEventRecorder()
+        let firstCollector = record(firstSession.events(), into: firstRecorder)
+        try await firstSession.open(.japaneseToSimplifiedChinese(generationID: 47))
+        await old.emit(.session(generationID: 47, .resumableHandle("H1")))
+        try await firstRecorder.waitForEvent(.session(
+            generationID: 47,
+            .resumableHandle("H1")
+        ))
+        let oldInput = TranslationInput.silence(
+            mediaRange: 0.0..<0.1,
+            segmentID: 1,
+            generationID: 47
+        )
+        try await firstSession.sendAudio(oldInput)
+        let staleResume = Task { try await firstSession.resume(handle: "H1") }
+        try await factory.waitForRequestCount(2)
+
+        await firstSession.close()
+        try await firstRecorder.waitForEvent(.session(generationID: 47, .closed))
+        await setupGate.open()
+        await #expect(throws: TranslationEngineError.setupRejected) {
+            try await staleResume.value
+        }
+        let secondSession = ResilientTranslationSession(factory: factory, clock: clock)
+        try await secondSession.open(.japaneseToSimplifiedChinese(generationID: 48))
+
+        #expect(await staleCandidate.sentInputs.isEmpty)
+        #expect(await staleCandidate.endStreamCount == 0)
+        #expect(await staleCandidate.closeCount == 1)
+        #expect(await old.closeCount == 1)
+        #expect(await nextGeneration.sentInputs.isEmpty)
+        #expect(await nextGeneration.endStreamCount == 0)
+        #expect(await nextGeneration.closeCount == 0)
+        #expect(await factory.requests.map(\.configuration.generationID) == [47, 47, 48])
+        #expect(await factory.requests.map(\.resumeHandle) == [nil, "H1", nil])
+        await secondSession.close()
+        firstCollector.cancel()
     }
 
     @Test func promotionWaitsForWatermarkEndingHandleBeforeFinalValidation() async throws {
@@ -795,12 +1582,14 @@ struct ResilientSessionTests {
         let resuming = Task { try await session.resume(handle: "old-watermark-handle") }
         try await factory.waitForPreparedCount(2)
         await handleClockGate.open()
-        await #expect(throws: TranslationEngineError.setupRejected) {
-            try await resuming.value
-        }
-        #expect(await factory.promotedCount == 1)
-        #expect(await old.closeCount == 0)
-        #expect(await staleCandidate.closeCount == 1)
+        try await recorder.waitForEvent(.session(
+            generationID: 46,
+            .resumableHandle("new-watermark-handle")
+        ))
+        try await resuming.value
+        #expect(await factory.promotedCount == 2)
+        #expect(await old.closeCount == 1)
+        #expect(await staleCandidate.closeCount == 0)
         await session.close()
         collector.cancel()
     }
@@ -1337,7 +2126,12 @@ struct ResilientSessionTests {
                 .candidate(replacement),
             ]
         )
-        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: ResilientTranslationSession.proactiveRotationInterval,
+            candidateSetupTimeout: .seconds(4)
+        )
         let recorder = ResilientEventRecorder()
         let collector = record(session.events(), into: recorder)
         try await session.open(.japaneseToSimplifiedChinese(generationID: 29))
@@ -1372,6 +2166,31 @@ struct ResilientSessionTests {
         collector.cancel()
     }
 
+    @Test func initialCandidateAllowsSlowTokenAndWebSocketSetupLatency() async throws {
+        let clock = TestSessionClock()
+        let candidate = ScriptedTranslationEngine()
+        let setupGate = CancellationGate()
+        let factory = ScriptedEngineFactory(
+            clock: clock,
+            plans: [.candidate(candidate, setup: setupGate)]
+        )
+        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let opening = Task {
+            try await session.open(.japaneseToSimplifiedChinese(generationID: 42))
+        }
+
+        try await factory.waitForRequestCount(1)
+        try await clock.waitForSleep(
+            until: ResilientTranslationSession.candidateSetupTimeout
+        )
+        await clock.advance(to: .seconds(20))
+        await setupGate.open()
+
+        try await opening.value
+        #expect(await candidate.closeCount == 0)
+        await session.close()
+    }
+
     @Test func goAwayHealthySetupOverlapDoesNotStartOutageBudgetOrProtectivePause() async throws {
         let clock = TestSessionClock()
         let old = ScriptedTranslationEngine()
@@ -1381,7 +2200,12 @@ struct ResilientSessionTests {
             clock: clock,
             plans: [.candidate(old), .candidate(candidate, setup: setupGate)]
         )
-        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: ResilientTranslationSession.proactiveRotationInterval,
+            candidateSetupTimeout: .seconds(4)
+        )
         let recorder = ResilientEventRecorder()
         let collector = record(session.events(), into: recorder)
         try await session.open(.japaneseToSimplifiedChinese(generationID: 37))
@@ -1470,12 +2294,17 @@ struct ResilientSessionTests {
         let factory = GeminiLiveEngineFactory(
             endpoint: URL(string: "wss://fixture.invalid/live")!,
             tokens: EphemeralTokenBroker(
-                keychain: KeychainStore(backend: CandidateKeychainBackend()),
+                credentials: CandidateCredentialStore(),
                 http: CandidateTokenHTTPClient()
             ),
             transport: transport
         )
-        let session = ResilientTranslationSession(factory: factory, clock: clock)
+        let session = ResilientTranslationSession(
+            factory: factory,
+            clock: clock,
+            rotationInterval: ResilientTranslationSession.proactiveRotationInterval,
+            candidateSetupTimeout: .seconds(4)
+        )
         let recorder = ResilientEventRecorder()
         let collector = record(session.events(), into: recorder)
         try await session.open(.japaneseToSimplifiedChinese(generationID: 36))
@@ -1636,7 +2465,7 @@ struct ResilientSessionTests {
         )
         let tokenHTTP = CandidateTokenHTTPClient()
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            credentials: CandidateCredentialStore(),
             http: tokenHTTP
         )
         let factory = GeminiLiveEngineFactory(
@@ -1681,24 +2510,218 @@ struct ResilientSessionTests {
 
         var iterator = second.engine.events().makeAsyncIterator()
         _ = await second.prepareForPromotion(afterResponseSequence: 0)
+        try await second.engine.sendAudio(.silence(
+            mediaRange: 23.0..<23.1,
+            segmentID: 22_003,
+            generationID: 22
+        ))
         await second.commitPromotion()
+        secondConnection.deliver(candidateOutputMessage())
         secondConnection.deliver(candidateOutputMessage())
         secondConnection.deliver(candidateOutputMessage())
         let firstOutput = try await nextResilientOutput(from: &iterator)
         let secondOutput = try await nextResilientOutput(from: &iterator)
-        #expect([firstOutput.sourceSegmentID, secondOutput.sourceSegmentID] == [
+        let thirdOutput = try #require(
+            await nextResilientOutputBeforeFault(from: &iterator)
+        )
+        #expect([
+            firstOutput.sourceSegmentID,
+            secondOutput.sourceSegmentID,
+            thirdOutput.sourceSegmentID,
+        ] == [
             22_001,
             22_002,
+            22_003,
         ])
-        #expect([firstOutput.sourceMediaRange, secondOutput.sourceMediaRange] == [
+        #expect([
+            firstOutput.sourceMediaRange,
+            secondOutput.sourceMediaRange,
+            thirdOutput.sourceMediaRange,
+        ] == [
             22.0..<22.5,
             22.5..<23.0,
+            23.0..<23.1,
         ])
-        #expect([firstOutput.responseSequence, secondOutput.responseSequence] == [1, 2])
+        #expect([
+            firstOutput.responseSequence,
+            secondOutput.responseSequence,
+            thirdOutput.responseSequence,
+        ] == [1, 2, 3])
         #expect(firstConnection.closeCount == 0)
 
         await first.engine.close()
         await second.engine.close()
+    }
+
+    @Test func geminiFactoryCancellationRestoresPredecessorWithoutRegisteringCandidate() async throws {
+        let firstConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let secondConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let thirdConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let transport = CandidateGeminiTransport(
+            connections: [firstConnection, secondConnection, thirdConnection]
+        )
+        let broker = EphemeralTokenBroker(
+            credentials: CandidateCredentialStore(),
+            http: CandidateTokenHTTPClient()
+        )
+        let factory = GeminiLiveEngineFactory(
+            endpoint: URL(string: "wss://fixture.invalid/live")!,
+            tokens: broker,
+            transport: transport
+        )
+        let configuration = TranslationConfiguration.japaneseToSimplifiedChinese(
+            generationID: 23
+        )
+        let sessionID = UUID()
+
+        let first = try await factory.makeCandidate(.init(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: nil
+        ))
+        var firstIterator = first.engine.events().makeAsyncIterator()
+        _ = await first.prepareForPromotion(afterResponseSequence: 0)
+        await first.commitPromotion()
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 22.8..<22.9,
+            segmentID: 23_000,
+            generationID: 23
+        ))
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 22.9..<23.0,
+            segmentID: 23_001,
+            generationID: 23
+        ))
+
+        let second = try await factory.makeCandidate(.init(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: "cancelled-resume"
+        ))
+        _ = await second.prepareForPromotion(afterResponseSequence: 0)
+        await second.cancelPromotion()
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 23.0..<23.1,
+            segmentID: 23_002,
+            generationID: 23
+        ))
+        firstConnection.deliver(candidateOutputMessage())
+        #expect(try await nextResilientOutput(from: &firstIterator).sourceSegmentID == 23_000)
+
+        let third = try await factory.makeCandidate(.init(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: "resume-after-cancel"
+        ))
+        var thirdIterator = third.engine.events().makeAsyncIterator()
+        _ = await third.prepareForPromotion(afterResponseSequence: 0)
+        await third.commitPromotion()
+        thirdConnection.deliver(candidateOutputMessage())
+        thirdConnection.deliver(candidateOutputMessage())
+        let firstRestoredOutput = try await nextResilientOutput(from: &thirdIterator)
+        let secondRestoredOutput = try await nextResilientOutput(from: &thirdIterator)
+        #expect([
+            firstRestoredOutput.sourceSegmentID,
+            secondRestoredOutput.sourceSegmentID,
+        ] == [23_001, 23_002])
+        #expect([
+            firstRestoredOutput.sourceMediaRange,
+            secondRestoredOutput.sourceMediaRange,
+        ] == [22.9..<23.0, 23.0..<23.1])
+
+        await first.engine.close()
+        await second.engine.close()
+        await third.engine.close()
+    }
+
+    @Test func geminiFactoryTransfersPartialTurnWithoutFabricatingCompletion() async throws {
+        let firstConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let secondConnection = CandidateGeminiConnection(
+            initialMessages: [candidateSetupCompleteMessage()]
+        )
+        let transport = CandidateGeminiTransport(
+            connections: [firstConnection, secondConnection]
+        )
+        let broker = EphemeralTokenBroker(
+            credentials: CandidateCredentialStore(),
+            http: CandidateTokenHTTPClient()
+        )
+        let factory = GeminiLiveEngineFactory(
+            endpoint: URL(string: "wss://fixture.invalid/live")!,
+            tokens: broker,
+            transport: transport
+        )
+        let configuration = TranslationConfiguration.japaneseToSimplifiedChinese(
+            generationID: 23
+        )
+        let sessionID = UUID()
+
+        let first = try await factory.makeCandidate(TranslationEngineCandidateRequest(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: nil
+        ))
+        let firstRecorder = ResilientEventRecorder()
+        let firstCollector = record(first.engine.events(), into: firstRecorder)
+        _ = await first.prepareForPromotion(afterResponseSequence: 0)
+        await first.commitPromotion()
+        try await first.engine.sendAudio(.silence(
+            mediaRange: 23.0..<23.5,
+            segmentID: 23_001,
+            generationID: 23
+        ))
+        firstConnection.deliver(candidatePartialOutputMessage())
+        try await firstRecorder.waitForOutputCount(1)
+        try await first.engine.endStream()
+
+        let second = try await factory.makeCandidate(TranslationEngineCandidateRequest(
+            sessionID: sessionID,
+            configuration: configuration,
+            resumeHandle: "resume-after-partial-output"
+        ))
+        let secondRecorder = ResilientEventRecorder()
+        let secondCollector = record(second.engine.events(), into: secondRecorder)
+        _ = await second.prepareForPromotion(afterResponseSequence: 0)
+
+        #expect(!(await firstRecorder.events).contains(where: {
+            if case .responseCompleted = $0 { true } else { false }
+        }))
+
+        await second.commitPromotion()
+        #expect(!(await secondRecorder.events).contains(where: {
+            if case .responseCompleted = $0 { true } else { false }
+        }))
+        secondConnection.deliver(Data(
+            #"{"serverContent":{"turnComplete":true}}"#.utf8
+        ))
+        _ = await secondRecorder.waitForEvent {
+            $0 == .responseCompleted(
+                generationID: 23,
+                responseSequence: 1,
+                reason: .normal
+            )
+        }
+        let firstCompletions = await firstRecorder.events.filter {
+            if case .responseCompleted = $0 { true } else { false }
+        }
+        let secondCompletions = await secondRecorder.events.filter {
+            if case .responseCompleted = $0 { true } else { false }
+        }
+        #expect(firstCompletions.isEmpty)
+        #expect(secondCompletions.count == 1)
+
+        await first.engine.close()
+        await second.engine.close()
+        firstCollector.cancel()
+        secondCollector.cancel()
     }
 
     @Test func geminiFactoryScopesHandoffCheckpointByResilientSession() async throws {
@@ -1715,7 +2738,7 @@ struct ResilientSessionTests {
             connections: [aFirstConnection, bFirstConnection, aSecondConnection]
         )
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: CandidateKeychainBackend()),
+            credentials: CandidateCredentialStore(),
             http: CandidateTokenHTTPClient()
         )
         let factory = GeminiLiveEngineFactory(
@@ -2214,6 +3237,7 @@ private struct CandidatePlan: @unchecked Sendable {
 
 private enum ScriptedFailure: Error, Sendable {
     case setup
+    case send
     case stream
 }
 
@@ -2232,12 +3256,74 @@ private struct CountWaiter: Sendable {
     }
 }
 
+private enum SendOutcome: Equatable, Sendable {
+    case succeeded
+    case cancelled
+    case engineError(TranslationEngineError)
+    case unexpectedError
+}
+
+private actor SendOutcomeRecorder {
+    private(set) var value: SendOutcome?
+
+    func record(_ value: SendOutcome) {
+        self.value = value
+    }
+}
+
+private actor ControlledCapacityRecoveryTriggerExecutor {
+    private struct PendingOperation: Sendable {
+        let operation: @Sendable () async -> Void
+        let continuation: CheckedContinuation<Void, Never>
+    }
+
+    private var pending: [PendingOperation] = []
+    private var scheduledCount = 0
+    private var countWaiters: [CountWaiter] = []
+    private var isOpen = false
+
+    func execute(_ operation: @escaping @Sendable () async -> Void) async {
+        scheduledCount += 1
+        let ready = countWaiters.filter { $0.count <= scheduledCount }
+        countWaiters.removeAll { $0.count <= scheduledCount }
+        ready.forEach { $0.continuation.resume() }
+        if isOpen {
+            await operation()
+            return
+        }
+        await withCheckedContinuation {
+            pending.append(PendingOperation(operation: operation, continuation: $0))
+        }
+    }
+
+    func waitForScheduledCount(_ count: Int) async throws {
+        guard scheduledCount < count else { return }
+        await withCheckedContinuation { countWaiters.append(CountWaiter(count, $0)) }
+    }
+
+    func runAllAndOpen() async {
+        isOpen = true
+        while !pending.isEmpty {
+            let next = pending.removeFirst()
+            await next.operation()
+            next.continuation.resume()
+        }
+    }
+}
+
+private enum ScriptedInputCommand: Equatable, Sendable {
+    case audio(TranslationInput)
+    case endStream
+}
+
 private actor ScriptedTranslationEngine: TranslationEngine {
     private nonisolated let stream: AsyncThrowingStream<TranslationEvent, Error>
     private let continuation: AsyncThrowingStream<TranslationEvent, Error>.Continuation
     private var closes = 0
     private var inputs: [TranslationInput] = []
+    private var inputCommands: [ScriptedInputCommand] = []
     private var endStreams = 0
+    private var sendErrors: [ScriptedFailure]
     private var emittedEvents: UInt64 = 0
     private var streamTerminated = false
     private var configuredGenerationID: UInt64?
@@ -2252,11 +3338,13 @@ private actor ScriptedTranslationEngine: TranslationEngine {
     private var endStreamWaiters: [CountWaiter] = []
 
     init(
+        sendErrors: [ScriptedFailure] = [],
         endStreamGate: AsyncGate? = nil,
         closeGate: AsyncGate? = nil,
         releaseHeldEventsOnActivitySnapshotRead: Bool = false,
         releaseHeldStreamTerminationOnActivitySnapshotRead: Bool = false
     ) {
+        self.sendErrors = sendErrors
         self.endStreamGate = endStreamGate
         self.closeGate = closeGate
         self.releaseHeldEventsOnActivitySnapshotRead =
@@ -2271,9 +3359,14 @@ private actor ScriptedTranslationEngine: TranslationEngine {
 
     nonisolated func events() -> AsyncThrowingStream<TranslationEvent, Error> { stream }
     func open(_ configuration: TranslationConfiguration) async throws {}
-    func sendAudio(_ chunk: TranslationInput) async throws { inputs.append(chunk) }
+    func sendAudio(_ chunk: TranslationInput) async throws {
+        if !sendErrors.isEmpty { throw sendErrors.removeFirst() }
+        inputs.append(chunk)
+        inputCommands.append(.audio(chunk))
+    }
     func endStream() async throws {
         endStreams += 1
+        inputCommands.append(.endStream)
         let ready = endStreamWaiters.filter { $0.count <= endStreams }
         endStreamWaiters.removeAll { $0.count <= endStreams }
         ready.forEach { $0.continuation.resume() }
@@ -2290,6 +3383,7 @@ private actor ScriptedTranslationEngine: TranslationEngine {
 
     var closeCount: Int { closes }
     var sentInputs: [TranslationInput] { inputs }
+    var submittedCommands: [ScriptedInputCommand] { inputCommands }
     var endStreamCount: Int { endStreams }
     var emittedEventCount: UInt64 { emittedEvents }
 
@@ -2458,13 +3552,11 @@ private func record(
     }
 }
 
-private struct CandidateKeychainBackend: KeychainBackend {
-    func read(service: String, account: String) throws -> Data? {
-        Data("fixture-api-key".utf8)
-    }
+private struct CandidateCredentialStore: CredentialStore {
+    func load() throws -> Secret? { Secret("fixture-api-key") }
 
-    func write(_ data: Data, service: String, account: String) throws {}
-    func delete(service: String, account: String) throws {}
+    func save(_: Secret) throws {}
+    func delete() throws {}
 }
 
 private actor CandidateTokenHTTPClient: EphemeralTokenHTTPClient {
@@ -2650,6 +3742,12 @@ private func candidateOutputMessage() -> Data {
     )
 }
 
+private func candidatePartialOutputMessage() -> Data {
+    Data(
+        #"{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAABAA=="}}]}}}"#.utf8
+    )
+}
+
 private func nextResilientOutput(
     from iterator: inout AsyncThrowingStream<TranslationEvent, Error>.Iterator
 ) async throws -> TranslationOutput {
@@ -2657,4 +3755,20 @@ private func nextResilientOutput(
         if case let .output(output) = event { return output }
     }
     throw ScriptedFailure.setup
+}
+
+private func nextResilientOutputBeforeFault(
+    from iterator: inout AsyncThrowingStream<TranslationEvent, Error>.Iterator
+) async throws -> TranslationOutput? {
+    while let event = try await iterator.next() {
+        switch event {
+        case let .output(output):
+            return output
+        case .fault:
+            return nil
+        default:
+            continue
+        }
+    }
+    return nil
 }

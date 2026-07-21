@@ -170,6 +170,17 @@ const ERROR_LABELS: Record<StableError, string> = {
   session_in_use: "另一个 IINA 播放器正在使用实时中文配音",
 };
 
+export function setAPIKey(
+  sidecars: Pick<SidecarManager, "configureAPIKey">,
+  showOSD: (message: string) => void,
+): void {
+  void sidecars.configureAPIKey().then((updated) => {
+    showOSD(updated
+      ? "Gemini API Key 已保存到本机 .env"
+      : "Gemini API Key 未更新");
+  });
+}
+
 function installIINAPlugin(api: IINA.IINAGlobal): void {
   api.console.log(`sts-live plugin ${PLUGIN_VERSION} loaded`);
   let settings = loadSettings(api);
@@ -257,7 +268,7 @@ function installIINAPlugin(api: IINA.IINAGlobal): void {
         api.core.osd("请在 IINA 设置 > 插件 > STS Live > 偏好设置中调整");
       },
       setAPIKey: () => {
-        api.core.osd("正在等待本地服务的安全 Keychain 输入窗口");
+        setAPIKey(sidecars, (message) => api.core.osd(message));
       },
       setVoiceMode: (mode) => {
         settings = applyVoiceMode(api, settings, mode);

@@ -29,6 +29,8 @@ jobs:
           fi
       - name: Resolve dependencies
         run: swift package resolve
+      - name: Verify Swift lockfile is current
+        run: git diff --exit-code -- Package.resolved
       - name: Run tests
         run: swift test
       - name: Verify sidecar entry point
@@ -49,6 +51,50 @@ jobs:
           cache: npm
           cache-dependency-path: plugin/package-lock.json
       - run: npm ci
+      - name: Verify npm lockfile is current
+        run: git diff --exit-code -- package-lock.json
       - run: npm test
       - run: npm run typecheck
       - run: npm run build
+
+  packaging-security:
+    name: Packaging and security
+    runs-on: macos-26
+    timeout-minutes: 30
+    needs: [swift, plugin]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - name: Install packaging runtimes
+        run: |
+          brew install shellcheck ripgrep
+          if [[ ! -x /opt/homebrew/bin/ffmpeg || ! -x /opt/homebrew/bin/ffprobe ]]; then
+            brew install ffmpeg
+          fi
+          if ! brew list --versions onnxruntime >/dev/null; then
+            brew install onnxruntime
+          fi
+          brew install --cask iina
+      - name: Test release scripts
+        run: |
+          shellcheck -x scripts/*.sh Tests/ScriptsTests/*.sh
+          bash Tests/ScriptsTests/Task19Tests.sh
+          scripts/security-scan.sh .
+      - name: Verify packaging mechanics
+        run: scripts/package.sh --skip-models
+      - name: Verify package outputs and clean lockfiles
+        run: |
+          test -s .artifacts/sts-live.iinaplgz
+          test -x .artifacts/release-data/bin/sts-live-sidecar
+          test -f .artifacts/release-data/MODELS_SKIPPED.txt
+          git diff --exit-code -- Package.resolved plugin/package-lock.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sts-live-packaging-check
+          path: |
+            .artifacts/sts-live.iinaplgz
+            .artifacts/release-data/MODELS_SKIPPED.txt

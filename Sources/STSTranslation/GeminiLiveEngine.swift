@@ -33,6 +33,8 @@ public actor GeminiLiveEngine: TranslationEngine {
     private var connectionEpoch: UInt64 = 0
     private var pendingBindings: [SourceBinding] = []
     private var activeTurn: ActiveTurn?
+    private var endStreamSendInFlight = false
+    private var endStreamSendWaiters: [CheckedContinuation<Void, Never>] = []
     private var completedSegmentIDs: Set<UInt64> = []
     private var segmentChunkCounts: [UInt64: Int] = [:]
     private var responseSequence: UInt64 = 0
@@ -43,7 +45,7 @@ public actor GeminiLiveEngine: TranslationEngine {
 
     public init(
         endpoint: URL = GeminiLiveEngine.productionEndpoint,
-        tokens: EphemeralTokenBroker = EphemeralTokenBroker()
+        tokens: EphemeralTokenBroker
     ) {
         self.endpoint = endpoint
         self.tokens = tokens
@@ -124,7 +126,10 @@ public actor GeminiLiveEngine: TranslationEngine {
         startReceivingAfterCandidateSetup()
     }
 
-    fileprivate func freezeForHandoff() -> GeminiSessionCheckpoint {
+    fileprivate func freezeForHandoff() async -> GeminiSessionCheckpoint {
+        while endStreamSendInFlight {
+            await withCheckedContinuation { endStreamSendWaiters.append($0) }
+        }
         handoffFrozen = true
         return GeminiSessionCheckpoint(
             pendingBindings: pendingBindings,
@@ -196,7 +201,21 @@ public actor GeminiLiveEngine: TranslationEngine {
 
     public func endStream() async throws {
         guard let connection else { throw TranslationEngineError.notOpen }
-        try await connection.send(try GeminiMessageCodec.endStream())
+        guard !endStreamSendInFlight else {
+            throw TranslationEngineError.segmentContractViolation
+        }
+        let epoch = connectionEpoch
+        endStreamSendInFlight = true
+        do {
+            try await connection.send(try GeminiMessageCodec.endStream())
+            guard isCurrent(connection, epoch: epoch) else {
+                throw TranslationEngineError.setupRejected
+            }
+            finishEndStreamSend()
+        } catch {
+            finishEndStreamSend()
+            throw error
+        }
     }
 
     public func resume(handle: String) async throws {
@@ -431,6 +450,9 @@ public actor GeminiLiveEngine: TranslationEngine {
         _ content: GeminiServerContent,
         generationID: UInt64
     ) {
+        let turnComplete = content.turnComplete ?? false
+        let interrupted = content.interrupted ?? false
+
         var pcm = Data()
         for part in content.modelTurn?.parts ?? [] {
             guard let inlineData = part.inlineData else { continue }
@@ -489,9 +511,8 @@ public actor GeminiLiveEngine: TranslationEngine {
         }
         let inputTranscriptionBeforeCompletion = turn.inputTranscription
         let outputTranscriptionBeforeCompletion = turn.outputTranscription
-        let turnComplete = content.turnComplete ?? false
-        let interrupted = content.interrupted ?? false
-        if turnComplete || interrupted {
+        let responseComplete = turnComplete || interrupted
+        if responseComplete {
             turn.inputTranscription = finalized(turn.inputTranscription)
             turn.outputTranscription = finalized(turn.outputTranscription)
         }
@@ -514,14 +535,14 @@ public actor GeminiLiveEngine: TranslationEngine {
                 outputTranscription: turn.outputTranscription
             )))
         }
-        if turnComplete || interrupted {
+        if responseComplete {
             emit(.responseCompleted(
                 generationID: turn.binding.generationID,
                 responseSequence: turn.responseSequence,
                 reason: interrupted ? .interrupted : .normal
             ))
         }
-        finishTurnIfNeeded(&turn, content: content)
+        finishTurnIfNeeded(&turn, responseComplete: responseComplete)
     }
 
     private func register(_ binding: SourceBinding) throws -> Bool {
@@ -583,14 +604,24 @@ public actor GeminiLiveEngine: TranslationEngine {
         return existing + fragment
     }
 
-    private func finishTurnIfNeeded(_ turn: inout ActiveTurn, content: GeminiServerContent) {
-        if content.turnComplete == true || content.interrupted == true {
+    private func finishTurnIfNeeded(
+        _ turn: inout ActiveTurn,
+        responseComplete: Bool
+    ) {
+        if responseComplete {
             completedSegmentIDs.insert(turn.binding.segmentID)
             segmentChunkCounts.removeValue(forKey: turn.binding.segmentID)
             activeTurn = nil
         } else {
             activeTurn = turn
         }
+    }
+
+    private func finishEndStreamSend() {
+        endStreamSendInFlight = false
+        let waiters = endStreamSendWaiters
+        endStreamSendWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 
     private func duration(from value: String?) -> Duration? {
@@ -649,7 +680,7 @@ public actor GeminiLiveEngineFactory: TranslationEngineFactory {
 
     public init(
         endpoint: URL = GeminiLiveEngine.productionEndpoint,
-        tokens: EphemeralTokenBroker = EphemeralTokenBroker()
+        tokens: EphemeralTokenBroker
     ) {
         self.endpoint = endpoint
         self.tokens = tokens
@@ -744,6 +775,10 @@ private actor GeminiCandidatePromotion {
         checkpoint = restoresCheckpoint
             ? await predecessor?.freezeForHandoff()
             : nil
+        await candidate.prepareForPromotion(
+            afterResponseSequence: replayFloor,
+            restoring: restoresCheckpoint ? checkpoint : nil
+        )
         return TranslationHandoffWatermark(
             responseSequence: max(checkpoint?.responseSequence ?? sequence, sequence),
             emittedEventCount: checkpoint?.emittedEventCount ?? 0
@@ -753,10 +788,6 @@ private actor GeminiCandidatePromotion {
     func commit() async {
         guard !completed else { return }
         completed = true
-        await candidate.prepareForPromotion(
-            afterResponseSequence: replayFloor,
-            restoring: restoresCheckpoint ? checkpoint : nil
-        )
         await factory?.recordPromotion(candidate, sessionID: sessionID)
         checkpoint = nil
     }

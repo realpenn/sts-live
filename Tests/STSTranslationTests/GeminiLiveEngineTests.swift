@@ -5,6 +5,20 @@ import Testing
 
 @Suite("GeminiLiveEngineTests", .serialized, .timeLimit(.minutes(1)))
 struct GeminiLiveEngineTests {
+    @Test func protobufJSONOmittedDefaultsDecodeAsEmptyValues() throws {
+        let message = try GeminiMessageCodec.decodeServer(Data(
+            #"{"serverContent":{"modelTurn":{},"inputTranscription":{},"outputTranscription":{}},"sessionResumptionUpdate":{},"error":{}}"#.utf8
+        ))
+
+        #expect(message.serverContent?.modelTurn?.parts.isEmpty == true)
+        #expect(message.serverContent?.inputTranscription?.text == "")
+        #expect(message.serverContent?.outputTranscription?.text == "")
+        #expect(message.sessionResumptionUpdate?.newHandle == "")
+        #expect(message.sessionResumptionUpdate?.resumable == false)
+        #expect(message.error?.code == 0)
+        #expect(message.error?.message == nil)
+    }
+
     @Test func activitySnapshotLinearizesEventsAndStreamClosure() async throws {
         try await withServer(.normal) { fake in
             let engine = GeminiLiveEngine(endpoint: fake.endpoint, tokens: fake.tokenBroker())
@@ -220,6 +234,145 @@ struct GeminiLiveEngineTests {
                 $0.pcm.count == 4 && $0.outputTranscription == .partial("ni hao")
             })
             #expect(outputs.last?.outputTranscription == .final("ni hao"))
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
+    @Test func endStreamDoesNotFabricateCompletionBeforeDelayedFirstOutput() async throws {
+        try await withServer(.normal) { fake in
+            let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: ScriptedGeminiTransport(connections: [connection])
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 37))
+            try await connection.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 7.0..<7.4,
+                segmentID: 3_701,
+                generationID: 37
+            ))
+            try await engine.endStream()
+            await Task.yield()
+            #expect(!(await recorder.allEvents).contains {
+                if case .responseCompleted = $0 { true } else { false }
+            })
+            connection.deliver(lateResponseDataMessage())
+            await recorder.waitForOutputCount(1)
+            #expect(await recorder.outputs.first?.sourceSegmentID == 3_701)
+            #expect(!(await recorder.allEvents).contains {
+                if case .responseCompleted = $0 { true } else { false }
+            })
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
+    @Test func onlyServerTurnCompleteFinishesTheResponseAfterEndStream() async throws {
+        try await withServer(.normal) { fake in
+            let connection = ScriptedGeminiConnection(initialMessages: [setupCompleteMessage()])
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: ScriptedGeminiTransport(connections: [connection])
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 38))
+            try await connection.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 8.0..<8.4,
+                segmentID: 3_801,
+                generationID: 38
+            ))
+
+            try await engine.endStream()
+
+            await Task.yield()
+            #expect(!(await recorder.allEvents).contains {
+                if case .responseCompleted = $0 { true } else { false }
+            })
+            #expect(await recorder.outputs.isEmpty)
+            connection.deliver(normalOutputMessage())
+            await recorder.waitForOutputCount(1)
+            let output = try #require(await recorder.outputs.last)
+            #expect(output.sourceSegmentID == 3_801)
+            #expect(output.responseSequence == 1)
+            _ = try #require(await eventuallyEvent(in: recorder) {
+                $0 == .responseCompleted(
+                    generationID: 38,
+                    responseSequence: 1,
+                    reason: .normal
+                )
+            })
+            await engine.close()
+            collector.cancel()
+        }
+    }
+
+    @Test func completionDuringSuspendedEndStreamDoesNotArmNextBinding() async throws {
+        try await withServer(.normal) { fake in
+            let sendGate = SuspendedSendGate()
+            let connection = ScriptedGeminiConnection(
+                initialMessages: [setupCompleteMessage()],
+                suspendedSendNumber: 3,
+                sendGate: sendGate
+            )
+            let engine = GeminiLiveEngine(
+                endpoint: fake.endpoint,
+                tokens: fake.tokenBroker(),
+                transport: ScriptedGeminiTransport(connections: [connection])
+            )
+            let recorder = TranslationEventRecorder()
+            let collector = record(engine.events(), into: recorder)
+            try await engine.open(.japaneseToSimplifiedChinese(generationID: 39))
+            try await connection.waitForReceiveCount(2)
+            try await engine.sendAudio(.silence(
+                mediaRange: 9.0..<9.4,
+                segmentID: 3_901,
+                generationID: 39
+            ))
+            connection.deliver(lateResponseDataMessage())
+            await recorder.waitForOutputCount(1)
+
+            let ending = Task { try await engine.endStream() }
+            await sendGate.waitUntilEntered()
+            connection.deliver(turnCompleteMessage())
+            _ = try #require(await eventuallyEvent(in: recorder) {
+                $0 == .responseCompleted(
+                    generationID: 39,
+                    responseSequence: 1,
+                    reason: .normal
+                )
+            })
+            await sendGate.open()
+            try await ending.value
+
+            try await engine.sendAudio(.silence(
+                mediaRange: 9.4..<9.8,
+                segmentID: 3_902,
+                generationID: 39
+            ))
+            connection.deliver(lateResponseDataMessage())
+            await recorder.waitForOutputCount(3)
+            try await Task.sleep(for: .milliseconds(40))
+            let completionsBeforeBoundary = await recorder.allEvents.filter {
+                if case .responseCompleted = $0 { true } else { false }
+            }
+            #expect(completionsBeforeBoundary.count == 1)
+
+            connection.deliver(turnCompleteMessage())
+            _ = try #require(await eventuallyEvent(in: recorder) {
+                $0 == .responseCompleted(
+                    generationID: 39,
+                    responseSequence: 2,
+                    reason: .normal
+                )
+            })
             await engine.close()
             collector.cancel()
         }
@@ -747,6 +900,19 @@ private func record(
     }
 }
 
+private func eventuallyEvent(
+    in recorder: TranslationEventRecorder,
+    where predicate: @escaping @Sendable (TranslationEvent) -> Bool
+) async -> TranslationEvent? {
+    for _ in 0..<1_000 {
+        if let event = await recorder.allEvents.first(where: predicate) {
+            return event
+        }
+        try? await Task.sleep(for: .milliseconds(1))
+    }
+    return nil
+}
+
 private final class ScriptedGeminiTransport: GeminiLiveTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var connections: [ScriptedGeminiConnection]
@@ -777,12 +943,29 @@ private final class ScriptedGeminiConnection: GeminiLiveConnection, @unchecked S
     private var waiters: [CheckedContinuation<Data, Error>] = []
     private var receiveCount = 0
     private var receiveCountWaiters: [UUID: ReceiveCountWaiter] = [:]
+    private var sendCount = 0
+    private let suspendedSendNumber: Int?
+    private let sendGate: SuspendedSendGate?
 
-    init(initialMessages: [Data] = []) {
+    init(
+        initialMessages: [Data] = [],
+        suspendedSendNumber: Int? = nil,
+        sendGate: SuspendedSendGate? = nil
+    ) {
         messages = initialMessages
+        self.suspendedSendNumber = suspendedSendNumber
+        self.sendGate = sendGate
     }
 
-    func send(_ data: Data) async throws {}
+    func send(_ data: Data) async throws {
+        let shouldSuspend = lock.withLock {
+            sendCount += 1
+            return sendCount == suspendedSendNumber
+        }
+        if shouldSuspend, let sendGate {
+            await sendGate.wait()
+        }
+    }
 
     func receive() async throws -> Data {
         if let message = beginReceive() {
@@ -856,6 +1039,34 @@ private final class ScriptedGeminiConnection: GeminiLiveConnection, @unchecked S
         let waiter = receiveCountWaiters.removeValue(forKey: id)
         lock.unlock()
         waiter?.continuation.resume(throwing: TestError.timeout)
+    }
+}
+
+private actor SuspendedSendGate {
+    private var isOpen = false
+    private var entered = false
+    private var openWaiters: [CheckedContinuation<Void, Never>] = []
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        entered = true
+        let waiters = enteredWaiters
+        enteredWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        guard !isOpen else { return }
+        await withCheckedContinuation { openWaiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        guard !entered else { return }
+        await withCheckedContinuation { enteredWaiters.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let waiters = openWaiters
+        openWaiters.removeAll()
+        waiters.forEach { $0.resume() }
     }
 }
 

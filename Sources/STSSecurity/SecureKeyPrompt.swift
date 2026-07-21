@@ -14,13 +14,13 @@ public enum SecureKeyPromptError: Error, Equatable, CustomStringConvertible, Sen
 
 @MainActor
 public final class SecureKeyPrompt {
-    private let keychain: KeychainStore
+    private let credentials: any CredentialStore
 
-    public init(keychain: KeychainStore = KeychainStore()) {
-        self.keychain = keychain
+    public init(credentials: any CredentialStore) {
+        self.credentials = credentials
     }
 
-    /// Presents a secure AppKit field and writes the accepted key directly to Keychain.
+    /// Presents a secure AppKit field and writes the accepted key to the dotenv store.
     /// Returns `false` when the user cancels without modifying the stored key.
     @discardableResult
     public func promptAndSave() throws -> Bool {
@@ -30,7 +30,7 @@ public final class SecureKeyPrompt {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Set Gemini API Key"
-        alert.informativeText = "The key is stored only in this Mac's Keychain."
+        alert.informativeText = "The key is stored in this Mac's local .env file."
         alert.accessoryView = field
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
@@ -48,7 +48,7 @@ public final class SecureKeyPrompt {
 
         let secret = Secret(value)
         defer { secret.erase() }
-        try keychain.save(secret)
+        try credentials.save(secret)
         return true
     }
 }

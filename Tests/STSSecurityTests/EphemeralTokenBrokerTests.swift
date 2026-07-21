@@ -7,7 +7,7 @@ struct EphemeralTokenBrokerTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     @Test func tokenRequestLocksTranslationConfiguration() async throws {
-        let backend = InMemoryTokenKeychainBackend(apiKey: "unit-test-api-key")
+        let credentials = InMemoryCredentialStore(apiKey: "unit-test-api-key")
         let http = RecordingTokenHTTPClient(
             expectedAPIKey: "unit-test-api-key",
             response: .init(
@@ -18,7 +18,7 @@ struct EphemeralTokenBrokerTests {
             )
         )
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: backend),
+            credentials: credentials,
             http: http,
             now: { Date(timeIntervalSince1970: 1_800_000_000) }
         )
@@ -71,7 +71,7 @@ struct EphemeralTokenBrokerTests {
 
     @Test func expiryNeverExceedsThirtyMinutes() async throws {
         let broker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: InMemoryTokenKeychainBackend(apiKey: "key")),
+            credentials: InMemoryCredentialStore(apiKey: "key"),
             http: RecordingTokenHTTPClient(
                 response: .init(statusCode: 200, body: Data(#"{"name":"token"}"#.utf8))
             ),
@@ -84,9 +84,83 @@ struct EphemeralTokenBrokerTests {
         #expect(token.newSessionsExpireAt <= token.expiresAt)
     }
 
+    @Test func sequentialIssuesReloadAPIKeyAndUseFreshRequestCopies() async throws {
+        let credentials = CountingCredentialStore(apiKey: "cached-api-key")
+        let http = FreshTokenHTTPClient()
+        let broker = EphemeralTokenBroker(
+            credentials: credentials,
+            http: http,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+
+        _ = try await broker.issue()
+        _ = try await broker.issue()
+
+        #expect(credentials.loadCount == 2)
+        #expect(await http.receivedAPIKeys() == ["cached-api-key", "cached-api-key"])
+        #expect(await http.receivedDistinctRequestSecrets())
+        #expect(await http.allRequestSecretsAreErased())
+    }
+
+    @Test func concurrentIssuesAcrossBrokerCopiesLoadFreshAPIKeys() async throws {
+        let credentials = CountingCredentialStore(apiKey: "shared-api-key")
+        let http = FreshTokenHTTPClient()
+        let broker = EphemeralTokenBroker(
+            credentials: credentials,
+            http: http,
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+        let brokerCopy = broker
+
+        async let first = broker.issue()
+        async let second = brokerCopy.issue()
+        _ = try await (first, second)
+
+        #expect(credentials.loadCount == 2)
+        #expect(await http.receivedAPIKeys().count == 2)
+    }
+
+    @Test func missingAPIKeyIsReportedAcrossBrokerCopies() async {
+        let credentials = CountingCredentialStore()
+        let broker = EphemeralTokenBroker(
+            credentials: credentials,
+            http: FreshTokenHTTPClient(),
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+        let brokerCopy = broker
+
+        await #expect(throws: EphemeralTokenBrokerError.missingAPIKey) {
+            try await broker.issue()
+        }
+        await #expect(throws: EphemeralTokenBrokerError.missingAPIKey) {
+            try await brokerCopy.issue()
+        }
+
+        #expect(credentials.loadCount == 2)
+    }
+
+    @Test func credentialLoadFailureIsReportedAcrossBrokerCopies() async {
+        let credentials = ThrowingCountingCredentialStore()
+        let broker = EphemeralTokenBroker(
+            credentials: credentials,
+            http: FreshTokenHTTPClient(),
+            now: { Date(timeIntervalSince1970: 1_800_000_000) }
+        )
+        let brokerCopy = broker
+
+        await #expect(throws: TestCredentialLoadError.failed) {
+            try await broker.issue()
+        }
+        await #expect(throws: TestCredentialLoadError.failed) {
+            try await brokerCopy.issue()
+        }
+
+        #expect(credentials.loadCount == 2)
+    }
+
     @Test func missingKeyAndServerFailuresHaveSanitizedDescriptions() async throws {
         let missingKeyBroker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: InMemoryTokenKeychainBackend()),
+            credentials: InMemoryCredentialStore(),
             http: RecordingTokenHTTPClient(response: .init(statusCode: 200, body: Data())),
             now: { Date(timeIntervalSince1970: 1_800_000_000) }
         )
@@ -94,6 +168,10 @@ struct EphemeralTokenBrokerTests {
         await #expect(throws: EphemeralTokenBrokerError.missingAPIKey) {
             try await missingKeyBroker.issue()
         }
+        #expect(
+            EphemeralTokenBrokerError.missingAPIKey.description
+                == "No Gemini API key is configured in the dotenv credential file"
+        )
 
         let apiKey = "must-not-leak-api-key"
         let returnedToken = "must-not-leak-token"
@@ -104,7 +182,7 @@ struct EphemeralTokenBrokerTests {
             )
         )
         let failingBroker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: InMemoryTokenKeychainBackend(apiKey: apiKey)),
+            credentials: InMemoryCredentialStore(apiKey: apiKey),
             http: failingHTTP,
             now: { Date(timeIntervalSince1970: 1_800_000_000) }
         )
@@ -152,7 +230,7 @@ struct EphemeralTokenBrokerTests {
     @Test func transportMalformedAndEmptyTokenFailuresStaySanitized() async throws {
         let key = "transport-secret-api-key"
         let transportBroker = EphemeralTokenBroker(
-            keychain: KeychainStore(backend: InMemoryTokenKeychainBackend(apiKey: key)),
+            credentials: InMemoryCredentialStore(apiKey: key),
             http: ThrowingTokenHTTPClient(),
             now: { Date(timeIntervalSince1970: 1_800_000_000) }
         )
@@ -171,7 +249,7 @@ struct EphemeralTokenBrokerTests {
             invalidUTF8Token,
         ] {
             let broker = EphemeralTokenBroker(
-                keychain: KeychainStore(backend: InMemoryTokenKeychainBackend(apiKey: key)),
+                credentials: InMemoryCredentialStore(apiKey: key),
                 http: RecordingTokenHTTPClient(
                     expectedAPIKey: key,
                     response: .init(statusCode: 200, body: body)
@@ -215,6 +293,29 @@ private actor RecordingTokenHTTPClient: EphemeralTokenHTTPClient {
     }
 }
 
+private actor FreshTokenHTTPClient: EphemeralTokenHTTPClient {
+    private var apiKeys: [String] = []
+    private var requestSecrets: [Secret] = []
+
+    func send(_ request: TokenHTTPRequest) async throws -> TokenHTTPResponse {
+        request.apiKey.withUTF8String { apiKeys.append($0) }
+        requestSecrets.append(request.apiKey)
+        return TokenHTTPResponse(statusCode: 200, body: Data(#"{"name":"token"}"#.utf8))
+    }
+
+    func receivedAPIKeys() -> [String] {
+        apiKeys
+    }
+
+    func receivedDistinctRequestSecrets() -> Bool {
+        Set(requestSecrets.map(ObjectIdentifier.init)).count == requestSecrets.count
+    }
+
+    func allRequestSecretsAreErased() -> Bool {
+        requestSecrets.allSatisfy(\.isEmpty)
+    }
+}
+
 private struct ThrowingTokenHTTPClient: EphemeralTokenHTTPClient {
     func send(_: TokenHTTPRequest) async throws -> TokenHTTPResponse {
         throw TestTransportError()
@@ -225,31 +326,92 @@ private struct TestTransportError: Error, CustomStringConvertible {
     var description: String { "transport failure containing transport-secret-api-key" }
 }
 
-private final class InMemoryTokenKeychainBackend: KeychainBackend, @unchecked Sendable {
+private final class InMemoryCredentialStore: CredentialStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var value: Data?
+    private var value: String?
 
     init(apiKey: String? = nil) {
-        value = apiKey.map { Data($0.utf8) }
+        value = apiKey
     }
 
-    func read(service _: String, account _: String) throws -> Data? {
+    func load() throws -> Secret? {
         lock.lock()
         defer { lock.unlock() }
-        return value
+        return value.map(Secret.init)
     }
 
-    func write(_ data: Data, service _: String, account _: String) throws {
+    func save(_ secret: Secret) throws {
         lock.lock()
         defer { lock.unlock() }
-        value = data
+        secret.withUTF8String { value = $0 }
     }
 
-    func delete(service _: String, account _: String) throws {
+    func delete() throws {
         lock.lock()
         defer { lock.unlock() }
         value = nil
     }
+}
+
+private final class CountingCredentialStore: CredentialStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    private var loads = 0
+
+    init(apiKey: String? = nil) {
+        value = apiKey
+    }
+
+    var loadCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return loads
+    }
+
+    func load() throws -> Secret? {
+        lock.lock()
+        defer { lock.unlock() }
+        loads += 1
+        return value.map(Secret.init)
+    }
+
+    func save(_ secret: Secret) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        secret.withUTF8String { value = $0 }
+    }
+
+    func delete() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        value = nil
+    }
+}
+
+private enum TestCredentialLoadError: Error, Equatable {
+    case failed
+}
+
+private final class ThrowingCountingCredentialStore: CredentialStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var loads = 0
+
+    var loadCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return loads
+    }
+
+    func load() throws -> Secret? {
+        lock.lock()
+        defer { lock.unlock() }
+        loads += 1
+        throw TestCredentialLoadError.failed
+    }
+
+    func save(_: Secret) throws {}
+
+    func delete() throws {}
 }
 
 private func readTestSecret(_ secret: Secret) -> String {

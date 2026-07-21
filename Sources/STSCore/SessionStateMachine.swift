@@ -30,6 +30,7 @@ public enum SessionEvent: Equatable, Sendable {
     case userResume
     case seek
     case relocationPrepared
+    case serviceFailure
     case protectionElapsed(seconds: Double)
     case fallbackRecovery(coverage: BufferCoverage, isSafeGap: Bool)
 }
@@ -94,6 +95,17 @@ public struct SessionStateMachine: Sendable {
             guard coverage.common >= targetSeconds else { return .none }
             state = .synchronized
             return .ready
+
+        case (.connecting, .serviceFailure),
+             (.prebuffering, .serviceFailure),
+             (.synchronized, .serviceFailure),
+             (.userPaused, .serviceFailure):
+            state = .protectionPaused
+            return .requestPause
+
+        case (.protectionPaused, .serviceFailure),
+             (.originalFallback, .serviceFailure):
+            return .none
 
         case let (.protectionPaused, .protectionElapsed(seconds)):
             guard seconds >= 15 else { return .none }

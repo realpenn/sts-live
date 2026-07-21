@@ -2,6 +2,37 @@
   "schema_version": 1,
   "annotation_version": "2026-07-16",
   "subjective_review_status": "passed",
+  "offline_acceptance": {
+    "schema_version": 1,
+    "machine": "Mac17,7",
+    "separator": {
+      "realtime_factor": 0.011709749125,
+      "maximum_realtime_factor": 0.5,
+      "source": "docs/benchmarks/separator-qualification.md"
+    },
+    "router": {
+      "realtime_factor": 0.0019846718838800927,
+      "maximum_realtime_factor": 0.1,
+      "source": "docs/benchmarks/router-qualification.md"
+    },
+    "timeline": {
+      "ordinary_dialogue_start_error_milliseconds": 0,
+      "maximum_ordinary_dialogue_start_error_milliseconds": 500,
+      "source": "AcceptanceTests.ordinaryDialogueSchedulingStartsWithinFiveHundredMilliseconds"
+    },
+    "long_session": {
+      "virtual_minutes": 90,
+      "minimum_rotations": 10,
+      "minimum_required_rotations": 9,
+      "sequence_integrity": true,
+      "generation_isolation": true,
+      "source": "ResilientSessionTests.virtualNinetyMinuteRunRotatesAtLeastNineTimesWithoutSequenceDamage"
+    },
+    "cache": {
+      "gemini_requests_on_revisit": 0,
+      "source": "AcceptanceTests.cacheRevisitMakesZeroTranslationRequests"
+    }
+  },
   "router_qualification": {
     "schema_version": 1,
     "annotation_version": "2026-07-17-public-v8",
