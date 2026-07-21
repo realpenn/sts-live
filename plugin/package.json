@@ -4,9 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/main.ts --bundle --platform=neutral --target=es2015 --outfile=dist/main.js",
+    "build": "esbuild src/main.ts --bundle --format=iife --platform=neutral --target=es2015 --outfile=dist/main.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "posttest": "npm run build && npm run test:bundle",
+    "test:bundle": "node test/build-contract.cjs"
   },
   "devDependencies": {
     "esbuild": "0.28.1",
